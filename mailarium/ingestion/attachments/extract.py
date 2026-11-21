@@ -54,6 +54,7 @@ def _run_ocr_process(command: list[str], *, timeout_seconds: int) -> subprocess.
         check=False,
         capture_output=True,
         text=True,
+        errors="replace",  # tesseract can emit non-UTF-8 bytes on stderr; must not abort ingest
         timeout=timeout_seconds,
     )
 

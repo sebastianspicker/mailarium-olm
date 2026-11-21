@@ -45,6 +45,8 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- Attachment OCR no longer aborts the whole ingest when Tesseract or
+  `pdftoppm` writes non-UTF-8 bytes to stderr; undecodable bytes are replaced.
 - Ingest no longer splits one email into thousands of chunks when long
   attachment names shrink the chunk window, keeps emails whose MIME words use
   an unknown charset, counts entities once for a message stored twice in one
