@@ -45,6 +45,24 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- Body cleaning no longer drops a short reply written above a quoted
+  `From:`/`Sent:`/`To:` block. When the header followed within three lines,
+  the greeting was kept and the reply text and sign-off were cut with the
+  quote. Body normalization version is now 12; earlier archives keep the old
+  cleaned text until their bodies are re-cleaned and re-embedded.
+- EWS sync now resolves to the same canonical message as an OLM import: the
+  EWS `InternetMessageId` is stored without angle brackets (as the OLM parser
+  does), EWS `...Z` timestamps are compared with OLM's zone-less UTC dates as
+  one instant, sender addresses are compared case-insensitively, and bodies
+  that differ only in whitespace match. Previously every synced item became a
+  second record.
+- EWS NTLM authentication now sends channel binding tokens. The response size
+  bound hid the TLS connection from `requests_ntlm`, so Exchange servers with
+  Extended Protection rejected NTLM with `EWSAuthenticationError`.
+- EWS sync now fills an OLM-imported message whose body is only Outlook's
+  ~256-character export preview, instead of storing the full remote copy as a
+  separate possible duplicate. Message-ID, sender and date must still match,
+  and the remote body must begin with the stored preview.
 - Attachment OCR no longer aborts the whole ingest when Tesseract or
   `pdftoppm` writes non-UTF-8 bytes to stderr; undecodable bytes are replaced.
 - Ingest no longer splits one email into thousands of chunks when long
@@ -154,6 +172,9 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Added
 
+- `EWS_FILL_PREVIEWS_ONLY=true` limits an EWS sync to completing archived
+  messages whose body is only Outlook's export preview. Other items are
+  skipped, so an OLM archive gains no EWS duplicates and keeps its bodies.
 - `mailarium mailbox resolve <proposal-id> --outcome executed|not-executed`
   closes an uncertain EWS proposal after the local operator has checked the
   mailbox. It requires an interactive terminal and is not exposed over MCP.

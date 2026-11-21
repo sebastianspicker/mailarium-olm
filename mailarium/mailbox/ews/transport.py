@@ -55,8 +55,29 @@ class EWSHTTPSSession:
         session = requests.Session()
         if self.authorization:
             session.headers["Authorization"] = self.authorization
-        session.auth = HttpNtlmAuth(self.ntlm_username, self.ntlm_password)
+        session.auth = _channel_binding_ntlm_auth(HttpNtlmAuth)(self.ntlm_username, self.ntlm_password)
         return _RequestsSession(session)
+
+
+def _channel_binding_ntlm_auth(base: Any) -> Any:
+    """Let requests_ntlm read the TLS certificate behind the size-bounding wrapper.
+
+    requests_ntlm only derives the channel binding token (CBT) from a raw urllib3 response;
+    without it, Exchange servers with Extended Protection reject NTLM with 401.
+    """
+
+    class _ChannelBindingNtlmAuth(base):
+        def _get_server_cert(self, response: Any) -> Any:
+            bounded = response.raw
+            if not isinstance(bounded, _BoundedRawResponse):
+                return super()._get_server_cert(response)
+            response.raw = bounded._raw
+            try:
+                return super()._get_server_cert(response)
+            finally:
+                response.raw = bounded
+
+    return _ChannelBindingNtlmAuth
 
 
 @dataclass(frozen=True)

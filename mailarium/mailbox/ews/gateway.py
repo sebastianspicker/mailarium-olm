@@ -600,7 +600,9 @@ def _parse_item(node) -> EWSItem:
         sender=node.findtext("t:From/t:Mailbox/t:EmailAddress", default=None, namespaces=_NS),
         body_text=node.findtext("t:Body", default=None, namespaces=_NS),
         received_at=node.findtext("t:DateTimeReceived", default=None, namespaces=_NS),
-        internet_message_id=node.findtext("t:InternetMessageId", default=None, namespaces=_NS),
+        # OLM stores Message-IDs without angle brackets; matching that keeps cross-source UIDs identical.
+        internet_message_id=(node.findtext("t:InternetMessageId", default="", namespaces=_NS) or "").strip().strip("<>").strip()
+        or None,
         recipients=_text_values(node, "t:ToRecipients/t:Mailbox/t:EmailAddress"),
         cc_recipients=_text_values(node, "t:CcRecipients/t:Mailbox/t:EmailAddress"),
         bcc_recipients=_text_values(node, "t:BccRecipients/t:Mailbox/t:EmailAddress"),

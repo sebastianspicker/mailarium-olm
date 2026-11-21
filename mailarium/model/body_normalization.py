@@ -113,7 +113,7 @@ def _has_newsletter_hint(text: str) -> bool:
     return any(phrase in lowered for phrase in ("unsubscribe", "view in browser", "manage preferences"))
 
 
-BODY_NORMALIZATION_VERSION = 11
+BODY_NORMALIZATION_VERSION = 12
 
 
 @dataclass(frozen=True)
@@ -205,8 +205,8 @@ def _reply_header_head(lines: list[str], start: int) -> str:
     ordinal = header_candidates.index(first_header_idx)
     if ordinal > 8 or _leading_header_count(lines, header_candidates[ordinal:]) < 3:
         return ""
-    cut_idx = tail_indices[0] if ordinal <= 3 else first_header_idx
-    return "\n".join(lines[:cut_idx]).rstrip()
+    # Cut at the header itself: lines before it are the reply (often a short greeting, text and sign-off).
+    return "\n".join(lines[:first_header_idx]).rstrip()
 
 
 def _bounded_non_empty_positions(lines: list[str], start: int, limit: int) -> list[int]:

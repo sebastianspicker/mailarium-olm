@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mailarium.ingestion.olm.body_forensics import render_forensic_text
@@ -20,6 +21,7 @@ from mailarium.model.attachment_identity import (
 )
 from mailarium.model.conversation_segments import extract_segments
 from mailarium.model.mailbox_models import MailboxMessageRecord
+from mailarium.model.rfc2822 import normalize_date
 
 from .attachments.extract import classify_text_extraction_state, extract_text_with_reason
 from .chunker import _chunk_forensic_email_surface, chunk_attachment, chunk_email
@@ -93,11 +95,76 @@ def canonical_uid_for_record(record: MailboxMessageRecord, *, db: ArchiveDatabas
 
 def _fingerprint_matches(record: MailboxMessageRecord, existing: sqlite3.Row, db: ArchiveDatabase) -> bool:
     """Require consistent envelope and content before cross-source identity reuse."""
-    sender_matches = not record.sender_email or not existing["sender_email"] or record.sender_email == existing["sender_email"]
-    date_matches = not record.received_at or not existing["date"] or record.received_at == existing["date"]
+    sender_matches = (
+        not record.sender_email
+        or not existing["sender_email"]
+        or record.sender_email.casefold() == str(existing["sender_email"]).casefold()
+    )
+    date_matches = not record.received_at or not existing["date"] or _same_utc_instant(record.received_at, existing["date"])
     body_hash = db.custody.compute_content_hash(record.body_text) if record.body_text else None
     content_matches = not body_hash or not existing["content_sha256"] or body_hash == existing["content_sha256"]
+    if not content_matches:
+        stored_body = str(existing["body_text"] or "")
+        # EWS and OLM render the same body with different line breaks; compare whitespace-normalized text.
+        content_matches = " ".join(stored_body.split()) == " ".join((record.body_text or "").split()) or _is_export_preview(
+            stored_body, record.body_text
+        )
     return bool(sender_matches and date_matches and content_matches)
+
+
+def fills_export_preview(record: MailboxMessageRecord, db: ArchiveDatabase) -> bool:
+    """Return whether a remote message is the full text of an archived message stored only as an export preview."""
+    if not record.internet_message_id:
+        return False
+    existing = db.queries.email_identity_fingerprint(hashlib.sha256(record.internet_message_id.encode()).hexdigest())
+    # Outlook's preview-only export keeps no HTML or raw text; a short body with raw surfaces is a real (cleaned) body.
+    return (
+        existing is not None
+        and not any(existing[column] for column in ("body_html", "raw_body_text", "raw_body_html"))
+        and _is_export_preview(str(existing["body_text"] or ""), record.body_text)
+        and _fingerprint_matches(record, existing, db)
+    )
+
+
+_DATE_TOLERANCE_SECONDS = 120
+
+
+def _same_utc_instant(left: str, right: str) -> bool:
+    """Compare EWS ``...Z`` timestamps with OLM's zone-less UTC timestamps.
+
+    Exchange reports older items' DateTimeReceived truncated to the minute and up to a minute
+    away from the OLM send time, so instants within two minutes count as the same message time.
+    """
+
+    def _utc(value: str) -> datetime | None:
+        try:
+            parsed = datetime.fromisoformat(normalize_date(str(value)) or str(value))
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+    a, b = _utc(left), _utc(right)
+    if a is None or b is None:
+        return str(left) == str(right)
+    return abs((a - b).total_seconds()) <= _DATE_TOLERANCE_SECONDS
+
+
+_EXPORT_PREVIEW_MAX_CHARS = 300
+_PREVIEW_PROBE_CHARS = 120
+
+
+def _is_export_preview(stored_body: str, remote_body: str | None) -> bool:
+    """Accept a stored body that is only Outlook's ~256-char export preview of the remote message.
+
+    OLM exports keep just this preview for items Outlook never downloaded; the full EWS body must
+    begin with it (whitespace-normalized) so the remote copy fills the record instead of duplicating it.
+    """
+    preview = " ".join(stored_body.split()).rstrip(" .…")
+    full = " ".join((remote_body or "").split())
+    if not preview or len(preview) > _EXPORT_PREVIEW_MAX_CHARS or len(full) <= len(preview):
+        return False
+    probe = preview[:_PREVIEW_PROBE_CHARS]
+    return len(probe) >= 20 and full.startswith(probe)
 
 
 def mailbox_record_to_email(record: MailboxMessageRecord, canonical_uid: str) -> ParsedMessage:

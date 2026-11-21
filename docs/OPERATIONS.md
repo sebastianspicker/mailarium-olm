@@ -195,6 +195,12 @@ appropriate:
 - `EWS_MAX_ATTACHMENT_TOTAL_BYTES_PER_SYNC`; and
 - `EWS_REQUEST_TIMEOUT_SECONDS`.
 
+`EWS_FILL_PREVIEWS_ONLY=true` restricts a sync to completing archived
+messages whose stored body is only Outlook's ~256-character export preview:
+Message-ID, sender and date must match, and the remote body must begin with
+the preview. Every other item is counted as `skipped_items` and leaves the
+archive unchanged; the folder cursor still advances past it.
+
 An attachment over a size, count, or per-sync byte limit is stored as metadata
 only (`extraction_state=binary_only`, `failure_reason` names the limit) and
 counted as `attachments_metadata_only`. Calendar, contact, and task items in

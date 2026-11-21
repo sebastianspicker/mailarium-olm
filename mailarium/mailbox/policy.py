@@ -31,6 +31,8 @@ class MailboxRuntimePolicy:
     read_enabled: bool = False
     write_enabled: bool = False
     attachment_content_enabled: bool = False
+    # Sync only completes archived messages whose body is just Outlook's export preview; everything else is skipped.
+    fill_previews_only: bool = False
     max_sync_items: int = 500
     max_attachment_bytes: int = 5_000_000
     max_attachments_per_item: int = 20
@@ -45,6 +47,7 @@ class MailboxRuntimePolicy:
             read_enabled=_env_flag("EWS_READ_ENABLED"),
             write_enabled=_env_flag("EWS_WRITE_ENABLED"),
             attachment_content_enabled=_env_flag("EWS_ATTACHMENT_CONTENT_ENABLED"),
+            fill_previews_only=_env_flag("EWS_FILL_PREVIEWS_ONLY"),
             max_sync_items=env_int("EWS_MAX_SYNC_ITEMS", 500, min_value=1, max_value=10_000),
             max_attachment_bytes=env_int(
                 "EWS_MAX_ATTACHMENT_BYTES",

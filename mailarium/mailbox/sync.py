@@ -247,6 +247,17 @@ class MailboxSynchronizer:
             )
             for item in items
         ]
+        if self.policy.fill_previews_only:
+            from mailarium.ingestion.mailbox_ingest import fills_export_preview
+
+            db = self.db
+            if db is None:  # sync() already refuses to start without the archive
+                raise RuntimeError("Mailbox synchronization requires the canonical ArchiveDatabase.")
+            kept = [(item, record) for item, record in zip(items, records, strict=True) if fills_export_preview(record, db)]
+            result["skipped_items"] += len(records) - len(kept)
+            items, records = tuple(item for item, _ in kept), [record for _, record in kept]
+            if not records:
+                return
         result["attachments_metadata_only"] += sum(
             "failure_reason" in attachment for record in records for attachment in record.attachments
         )

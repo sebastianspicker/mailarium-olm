@@ -321,9 +321,9 @@ class MessageQueryRepository(ArchiveRepository):
     # ------------------------------------------------------------------
 
     def email_identity_fingerprint(self, uid: str) -> sqlite3.Row | None:
-        """Return the sender, date, and content hash used to confirm cross-source identity."""
+        """Return the sender, date, content hash, and body used to confirm cross-source identity."""
         return self.conn.execute(
-            "SELECT sender_email,date,content_sha256 FROM emails WHERE uid=?",
+            "SELECT sender_email,date,content_sha256,body_text,body_html,raw_body_text,raw_body_html FROM emails WHERE uid=?",
             (uid,),
         ).fetchone()
 

@@ -73,7 +73,8 @@ the sync `--include-attachment-content` flag. The process bounds are
 `EWS_MAX_SYNC_ITEMS`, `EWS_MAX_ATTACHMENT_BYTES`,
 `EWS_MAX_ATTACHMENTS_PER_ITEM`, `EWS_MAX_ATTACHMENT_TOTAL_BYTES_PER_ITEM`,
 `EWS_MAX_ATTACHMENT_TOTAL_BYTES_PER_SYNC`, and
-`EWS_REQUEST_TIMEOUT_SECONDS`.
+`EWS_REQUEST_TIMEOUT_SECONDS`. `EWS_FILL_PREVIEWS_ONLY=true` limits a sync to
+filling archived messages stored only as Outlook's export preview.
 
 ```bash
 export EWS_USER='external-runtime-value'
