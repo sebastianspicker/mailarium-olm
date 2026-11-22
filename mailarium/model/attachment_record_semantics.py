@@ -461,7 +461,8 @@ def _ical_field_map(text: str) -> dict[str, list[str]]:
 
 def _ical_first(field_map: dict[str, list[str]], key: str) -> str:
     """Return the first non-empty value for an iCalendar field."""
-    return field_map.get(key, [""])[0]
+    # A whitespace-only field (e.g. "LOCATION: ") is mapped to an empty list.
+    return next(iter(field_map.get(key, ())), "")
 
 
 def _calendar_semantics_payload(field_map: dict[str, list[str]], text: str) -> dict[str, Any]:

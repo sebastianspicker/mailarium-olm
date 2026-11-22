@@ -45,6 +45,9 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- A calendar attachment with a whitespace-only iCalendar field (for example
+  `LOCATION: `) no longer raises `IndexError` when its email is read. The
+  error stopped `--reembed` and any read of that message.
 - Body cleaning no longer drops a short reply written above a quoted
   `From:`/`Sent:`/`To:` block. When the header followed within three lines,
   the greeting was kept and the reply text and sign-off were cut with the
