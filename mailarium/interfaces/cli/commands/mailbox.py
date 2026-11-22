@@ -33,7 +33,7 @@ def _run(args: argparse.Namespace, service: Any) -> Any:
         return _nested_action(args, service)
     if action == "readiness":
         return service.readiness(args.account_id)
-    if action == "sync":
+    if action in {"sync", "fetch-attachments"}:
         return _sync(args, service)
     if action == "triage":
         return service.triage(
@@ -73,6 +73,8 @@ def _proposals(args: argparse.Namespace, service: Any) -> Any:
 
 
 def _sync(args: argparse.Namespace, service: Any) -> Any:
+    if args.mailbox_action == "fetch-attachments":
+        return service.fetch_missing_attachments(args.account_id, out_dir=args.out_dir, folders=args.folders)
     return service.sync(
         args.account_id,
         folders=args.folders,

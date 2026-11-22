@@ -68,6 +68,30 @@ def _normalize_unprocessed_attachments(
         )
 
 
+def _indexed_attachment_contents(email: Any) -> list[tuple[int, str, bytes]]:
+    """Pair each extracted payload with its true position in ``email.attachments``.
+
+    ``attachment_contents`` omits attachments without a payload, so its own position is not the attachment
+    index. Payloads match metadata rows by name in order, so duplicate names pair up first-to-first.
+    """
+    attachments = getattr(email, "attachments", None) or []
+    used: set[int] = set()
+    indexed: list[tuple[int, str, bytes]] = []
+    unmatched = 0
+    for filename, content in getattr(email, "attachment_contents", None) or []:
+        index = next(
+            (i for i, row in enumerate(attachments) if i not in used and isinstance(row, dict) and row.get("name") == filename),
+            None,
+        )
+        if index is None:
+            # A payload without a metadata row gets a position past the rows, so it never overwrites another row.
+            index = len(attachments) + unmatched
+            unmatched += 1
+        used.add(index)
+        indexed.append((index, filename, content))
+    return indexed
+
+
 def _attachments_safe_for_stale_cleanup(email: Any) -> bool:
     """Return whether attachment payload extraction completed well enough for broad stale cleanup."""
     if bool(getattr(email, "_attachment_payload_extraction_failed", False)):

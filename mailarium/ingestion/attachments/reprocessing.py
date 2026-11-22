@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mailarium.model.attachment_identity import ensure_attachment_identity
@@ -12,9 +15,12 @@ from ..chunker import chunk_attachment
 from ..ingest_embed_pipeline import _attachment_completion_status
 from ..maintenance import _delete_chunk_ids
 from ..olm.parser import parse_olm
+from ..olm.xml_helpers import MAX_ATTACHMENT_BYTES
 from .extract import attachment_ocr_available_for, classify_text_extraction_state, extract_attachment_text_ocr, extract_text
 from .processing import (
+    _attachment_parent_metadata,
     _attachments_safe_for_stale_cleanup,
+    _indexed_attachment_contents,
     _mailbox_attachment_locator,
     _normalize_unprocessed_attachments,
     _set_attachment_evidence,
@@ -24,6 +30,28 @@ from .processing import (
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
+
+UNRESOLVED_PAYLOAD_REASON = "attachment_payload_unresolved"
+_MAX_OVERLAY_NAME_BYTES = 200
+
+
+def overlay_file_name(att_index: int, name: str) -> str:
+    """Return the overlay file name ``<index:03d>__<safe name>`` shared by the EWS fetch and reprocessing."""
+    return f"{att_index:03d}__{_safe_attachment_name(name)}"
+
+
+def _safe_attachment_name(name: str) -> str:
+    """Reduce an attachment name to one safe path component that keeps its extension."""
+    base = unicodedata.normalize("NFC", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1]
+    safe = "".join("_" if unicodedata.category(char) == "Cc" else char for char in base).strip()
+    if safe in {"", ".", ".."}:
+        return "attachment"
+    if len(safe.encode()) > _MAX_OVERLAY_NAME_BYTES:
+        stem, ext = os.path.splitext(safe)
+        if len(ext.encode()) > 32:
+            stem, ext = safe, ""
+        safe = stem.encode()[: _MAX_OVERLAY_NAME_BYTES - len(ext.encode())].decode(errors="ignore") + ext
+    return safe
 
 
 @dataclass(frozen=True)
@@ -35,6 +63,7 @@ class _ReprocessRequest:
     sqlite_path: str | None
     batch_size: int
     force: bool
+    attachment_overlay_dir: str | None = None
 
 
 @dataclass
@@ -46,6 +75,8 @@ class _ReprocessProgress:
     ocr_recovered: int = 0
     chunks_added: int = 0
     chunks_deleted: int = 0
+    overlay_applied: int = 0
+    overlay_ignored: int = 0
 
 
 @dataclass
@@ -64,8 +95,10 @@ class _ReprocessRuntime:
     pending_delete_ids: set[str]
 
 
-def _select_reprocess_uids(email_db: ArchiveDatabase, *, force: bool) -> set[str]:
-    """Select all attachment owners or only owners with degraded extraction."""
+def _select_reprocess_uids(email_db: ArchiveDatabase, *, force: bool, overlay_dir: str | None = None) -> set[str]:
+    """Select overlay owners, all attachment owners, or only owners with degraded extraction."""
+    if overlay_dir:
+        return {entry.name for entry in Path(overlay_dir).iterdir() if entry.is_dir()}
     if force:
         return email_db.attachments.attachment_owner_uids()
     return email_db.ingest_ledger.degraded_attachment_ingest_uids()
@@ -102,7 +135,7 @@ def _initialize_reprocess_runtime(request: _ReprocessRequest) -> _ReprocessRunti
             request=request,
             email_db=email_db,
             embedder=embedder,
-            target_uids=_select_reprocess_uids(email_db, force=request.force),
+            target_uids=_select_reprocess_uids(email_db, force=request.force, overlay_dir=request.attachment_overlay_dir),
             attachment_ids_by_uid=_attachment_chunk_ids_by_uid(embedder),
             progress=_ReprocessProgress(),
             pending_chunks=[],
@@ -226,7 +259,8 @@ def _extract_reprocessed_attachment(
         email.uid,
         filename,
         text,
-        email.to_dict(),
+        # The full email dict would copy every body and attachment text into each chunk's metadata.
+        _attachment_parent_metadata(email, email.to_dict()),
         att_index=att_index,
         attachment_id=attachment_id,
         content_sha256=content_sha256,
@@ -235,6 +269,30 @@ def _extract_reprocessed_attachment(
         evidence_strength="strong_text",
         ocr_used=ocr_used,
     )
+
+
+def _overlay_attachment_contents(runtime: _ReprocessRuntime, email: Any) -> list[tuple[int, str, bytes]]:
+    """Read overlay files that name an unresolved attachment of *email* at the index they carry."""
+    overlay_dir = Path(str(runtime.request.attachment_overlay_dir)) / str(email.uid)
+    if not overlay_dir.is_dir():
+        return []
+    attachments = getattr(email, "attachments", None) or []
+    contents: list[tuple[int, str, bytes]] = []
+    for entry in sorted(overlay_dir.iterdir()):
+        prefix, _marker, _rest = entry.name.partition("__")
+        index = int(prefix) if prefix.isdigit() else -1
+        row = attachments[index] if 0 <= index < len(attachments) and isinstance(attachments[index], dict) else {}
+        if (
+            not entry.is_file()
+            or row.get("failure_reason") != UNRESOLVED_PAYLOAD_REASON
+            or unicodedata.normalize("NFC", entry.name) != overlay_file_name(index, str(row.get("name") or ""))
+            or entry.stat().st_size > MAX_ATTACHMENT_BYTES
+        ):
+            runtime.progress.overlay_ignored += 1
+            continue
+        contents.append((index, str(row.get("name") or entry.name), entry.read_bytes()))
+        runtime.progress.overlay_applied += 1
+    return contents
 
 
 def _reprocess_completion_row(runtime: _ReprocessRuntime, email: Any, chunk_count: int) -> dict[str, object]:
@@ -305,7 +363,10 @@ def _run_attachment_reprocessing(runtime: _ReprocessRuntime) -> None:
         if email.uid not in runtime.target_uids:
             continue
         chunks: list[Any] = []
-        for att_index, (filename, content) in enumerate(getattr(email, "attachment_contents", []) or []):
+        contents = _indexed_attachment_contents(email)
+        if runtime.request.attachment_overlay_dir:
+            contents.extend(_overlay_attachment_contents(runtime, email))
+        for att_index, filename, content in contents:
             chunks.extend(_extract_reprocessed_attachment(runtime, email, att_index, filename, content))
         _queue_reprocessed_email(runtime, email, chunks)
         if len(runtime.pending_chunks) >= threshold or len(runtime.pending_emails) >= threshold:
@@ -331,9 +392,12 @@ def _reprocess_result(runtime: _ReprocessRuntime) -> dict[str, Any]:
         "ocr_recovered": progress.ocr_recovered,
         "chunks_deleted": progress.chunks_deleted,
         "chunks_added": progress.chunks_added,
+        "overlay_applied": progress.overlay_applied,
+        "overlay_ignored": progress.overlay_ignored,
         "message": (
             f"Reprocessed degraded attachments for {progress.updated} emails; "
-            f"recovered {progress.recovered_attachments} attachments ({progress.ocr_recovered} via OCR)."
+            f"recovered {progress.recovered_attachments} attachments ({progress.ocr_recovered} via OCR); "
+            f"overlay files applied {progress.overlay_applied}, ignored {progress.overlay_ignored}."
         ),
     }
 
@@ -345,9 +409,14 @@ def reprocess_degraded_attachments(
     sqlite_path: str | None = None,
     batch_size: int = 100,
     force: bool = False,
+    attachment_overlay_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Re-parse degraded mailbox attachments and attempt OCR recovery for image attachments."""
-    request = _ReprocessRequest(olm_path, vector_index_path, sqlite_path, batch_size, force)
+    """Re-parse degraded mailbox attachments and attempt OCR recovery for image attachments.
+
+    With *attachment_overlay_dir* only emails that own a subdirectory there are reprocessed, and overlay files
+    ``<index:03d>__<safe name>`` supply the content of attachments whose OLM payload was unresolved.
+    """
+    request = _ReprocessRequest(olm_path, vector_index_path, sqlite_path, batch_size, force, attachment_overlay_dir)
     runtime = _initialize_reprocess_runtime(request)
     try:
         if not runtime.target_uids:

@@ -81,6 +81,9 @@ export EWS_USER='external-runtime-value'
 export EWS_PASSWORD='external-runtime-value'
 export EWS_READ_ENABLED=true
 mailarium mailbox sync --account local-exchange
+mailarium mailbox fetch-attachments --account local-exchange --out private/ingest/ews-attachments
+mailarium-ingest private/ingest/archive.olm --reprocess-degraded-attachments \
+  --attachment-overlay private/ingest/ews-attachments
 mailarium mailbox triage --account local-exchange --create-proposals
 mailarium mailbox proposals list --state pending
 ```

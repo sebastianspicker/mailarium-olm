@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import mimetypes
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 SOURCE_FORMAT_INGESTION_MATRIX_VERSION = "1"
 
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"})
+
 """Image attachment extensions shared by ingestion and retrieval adapters."""
+
+
+def is_document_name(name: str | None) -> bool:
+    """True for a named file that is not a picture.
+
+    Mail clients flag any attachment with a Content-ID as inline, so "inline" alone does not mean an embedded image.
+    """
+    text = str(name or "")
+    return bool(PurePosixPath(text).suffix) and not (mimetypes.guess_type(text)[0] or "").startswith("image/")
+
 
 _ARCHIVE_EXTENSIONS = frozenset({".zip", ".gz", ".tar", ".rar", ".7z"})
 _TRANSCRIPT_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".log", ".json", ".xml", ".yaml", ".yml", ".rst"})

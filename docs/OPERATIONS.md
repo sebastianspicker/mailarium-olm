@@ -207,6 +207,23 @@ counted as `attachments_metadata_only`. Calendar, contact, and task items in
 mail folders are skipped and counted as `skipped_items`; selecting the
 `calendar`, `contacts`, or `tasks` folder still fails the sync.
 
+Attachments that the OLM export left without content
+(`failure_reason=attachment_payload_unresolved`) can be recovered from EWS
+without touching bodies or any other archive data:
+
+```bash
+EWS_ATTACHMENT_CONTENT_ENABLED=true mailarium mailbox fetch-attachments --account ACCOUNT_ID --out DIR
+mailarium-ingest ARCHIVE.olm --reprocess-degraded-attachments --attachment-overlay DIR
+```
+
+`fetch-attachments` walks every mail folder (or the `--folder` selection) from
+an in-memory watermark, matches items by Message-ID, pairs attachments by name,
+and writes `DIR/<email_uid>/<index:03d>__<name>` plus `DIR/manifest.jsonl`.
+It writes nothing to SQLite, the vector index, or stored sync cursors, applies
+the per-file and per-sync attachment byte limits, and skips files a previous
+run already downloaded. The reprocessing run then handles only the emails with
+a subdirectory in `DIR`.
+
 Use the local interactive CLI to approve or reject proposals. MCP may inspect
 and execute an already approved proposal, but cannot approve one. See the
 [CLI reference](CLI_REFERENCE.md) for account, sync, triage, proposal, and

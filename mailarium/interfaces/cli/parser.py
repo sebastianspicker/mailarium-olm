@@ -460,6 +460,14 @@ def _add_mailbox_subcommands(subparsers: Any) -> None:
         help="Persist synchronized mailbox records without creating vectors; re-embed later.",
     )
 
+    fetch = actions.add_parser(
+        "fetch-attachments",
+        help="Download attachments the OLM export left unresolved into a local folder (read-only).",
+    )
+    fetch.add_argument("--account", required=True, dest="account_id")
+    fetch.add_argument("--folder", action="append", default=[], dest="folders")
+    fetch.add_argument("--out", required=True, dest="out_dir", help="Directory that receives the files and manifest.jsonl.")
+
     folders = actions.add_parser("folders", help="Discover physical EWS mail folders under the read gate.")
     folder_actions = folders.add_subparsers(dest="mailbox_folders_action", required=True)
     discover = folder_actions.add_parser("discover", help="List physical mail folders; selection is explicit.")

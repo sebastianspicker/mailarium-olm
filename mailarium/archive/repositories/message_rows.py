@@ -566,6 +566,13 @@ def _attachment_value(att: dict[str, Any], existing: dict[str, Any], key: str, d
     return att.get(key) or existing.get(key, default)
 
 
+def _attachment_failure_reason(att: dict[str, Any], existing: dict[str, Any]) -> str:
+    """A fresh extraction result replaces the stored reason, so a recovered attachment loses its old failure."""
+    if att.get("extraction_state"):
+        return str(att.get("failure_reason") or "")
+    return str(existing.get("failure_reason") or "")
+
+
 def _attachment_ocr_used(att: dict[str, Any], existing: dict[str, Any]) -> bool:
     """Normalize legacy and current OCR flags to one boolean."""
     value = att.get("ocr_used")
@@ -601,7 +608,7 @@ def _attachment_persistence_rows(
         _attachment_value(att, existing, "ocr_engine"),
         _attachment_value(att, existing, "ocr_lang"),
         float(_attachment_value(att, existing, "ocr_confidence", 0.0)),
-        _attachment_value(att, existing, "failure_reason"),
+        _attachment_failure_reason(att, existing),
         _attachment_value(att, existing, "text_preview"),
         extracted_text,
         normalized_text,

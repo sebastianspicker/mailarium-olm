@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 
+from mailarium.model.attachment_profiles import is_document_name
 from mailarium.model.attachment_record_semantics import enrich_attachment_record
 from mailarium.model.attachment_surfaces import build_attachment_surfaces
 
@@ -117,6 +119,44 @@ class AttachmentRepository(ArchiveRepository):
         """Return every message UID that owns at least one attachment row."""
         rows = self.conn.execute("SELECT DISTINCT email_uid FROM attachments").fetchall()
         return {str(row["email_uid"]) for row in rows if str(row["email_uid"] or "")}
+
+    def unresolved_payload_targets(self) -> list[dict]:
+        """Return emails with a file attachment whose OLM payload was unresolved, for a read-only EWS fetch.
+
+        A file attachment is one that is not inline, or is inline but named like a document (a PDF with a
+        Content-ID is still a document). Each entry carries ``email_uid``, ``message_key`` (the SHA-256 of the
+        Message-ID that ``email_identity_fingerprint`` looks up, empty without a Message-ID) and every file
+        attachment as ``attachment_index``, ``name`` and ``unresolved``. The index is the row's rank by insertion
+        id among all of the email's rows: rows are inserted in ``email.attachments`` order, the OLM parser's order.
+        """
+        rows = self.conn.execute(
+            "SELECT e.uid AS email_uid, COALESCE(e.message_id, '') AS message_id, a.name, a.is_inline, "
+            "a.failure_reason, ROW_NUMBER() OVER (PARTITION BY a.email_uid ORDER BY a.id) - 1 AS attachment_index "
+            "FROM attachments a JOIN emails e ON e.uid = a.email_uid "
+            "WHERE a.email_uid IN (SELECT email_uid FROM attachments "
+            "WHERE failure_reason = 'attachment_payload_unresolved') "
+            "ORDER BY a.email_uid, a.id"
+        ).fetchall()
+        targets: dict[str, dict] = {}
+        for row in rows:
+            message_id = str(row["message_id"])
+            target = targets.setdefault(
+                str(row["email_uid"]),
+                {
+                    "email_uid": str(row["email_uid"]),
+                    "message_key": hashlib.sha256(message_id.encode()).hexdigest() if message_id else "",
+                    "attachments": [],
+                },
+            )
+            if not row["is_inline"] or is_document_name(row["name"]):
+                target["attachments"].append(
+                    {
+                        "attachment_index": int(row["attachment_index"]),
+                        "name": str(row["name"] or ""),
+                        "unresolved": row["failure_reason"] == "attachment_payload_unresolved",
+                    }
+                )
+        return [target for target in targets.values() if any(a["unresolved"] for a in target["attachments"])]
 
     def attachment_stats(self) -> dict:
         """Aggregate attachment statistics: counts, sizes, type distribution."""

@@ -6,7 +6,7 @@ import os
 import time
 from typing import Any
 
-from .attachments.processing import _normalize_unprocessed_attachments, _process_attachment
+from .attachments.processing import _indexed_attachment_contents, _normalize_unprocessed_attachments, _process_attachment
 from .context import IngestRequest, IngestRuntime, ProductionIngestDependencies
 from .lifecycle import checkpoint_ingest, close_ingest_runtime, complete_ingest, fail_ingest
 from .runtime import initialize_ingest_runtime
@@ -23,7 +23,7 @@ def _process_ingest_email(runtime: IngestRuntime, email: Any) -> None:
         runtime.pending_emails.append(email)
     attachment_count = image_count = 0
     if runtime.attachment_extractor and email.attachment_contents:
-        for att_index, (filename, content) in enumerate(email.attachment_contents):
+        for att_index, filename, content in _indexed_attachment_contents(email):
             attachment_delta, image_delta = _process_attachment(
                 runtime,
                 email,

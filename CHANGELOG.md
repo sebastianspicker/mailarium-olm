@@ -45,6 +45,19 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- Word attachments keep their table content on extraction. Forms such as job
+  descriptions store their text in tables and previously came out as headings
+  only.
+- A recovered attachment no longer keeps the failure reason stored for it
+  before; a fresh extraction result replaces it.
+- Attachment text extracted during ingest and `--reprocess-degraded-attachments`
+  is stored on the attachment it came from. When an earlier attachment of the
+  same email had no content in the OLM export, the text of the following
+  attachments was written onto the row before it.
+- `--reprocess-degraded-attachments` no longer copies the whole email record
+  (bodies and every attachment text) into the metadata of each recovered
+  attachment chunk. On an archive with 23,000 emails this had added 2 GB to
+  the SQLite file for 7,000 new chunks.
 - A calendar attachment with a whitespace-only iCalendar field (for example
   `LOCATION: `) no longer raises `IndexError` when its email is read. The
   error stopped `--reembed` and any read of that message.
@@ -181,6 +194,19 @@ and this project follows semantic versioning principles for public interfaces.
 - `mailarium mailbox resolve <proposal-id> --outcome executed|not-executed`
   closes an uncertain EWS proposal after the local operator has checked the
   mailbox. It requires an interactive terminal and is not exposed over MCP.
+- `mailarium mailbox fetch-attachments --account ID --out DIR` downloads from
+  EWS the attachments the OLM export left without content
+  (`failure_reason=attachment_payload_unresolved`) into
+  `DIR/<email_uid>/<index>__<name>` with a `manifest.jsonl`. It is read-only
+  for the archive and the mailbox: no SQLite, vector index or sync-cursor
+  writes. It needs `EWS_ATTACHMENT_CONTENT_ENABLED=true` and keeps the sync's
+  per-file and per-run byte limits; a rerun skips files already downloaded.
+  Embedded pictures are skipped; a document the mail client flagged as inline
+  because it carries a Content-ID is fetched.
+- `mailarium-ingest <archive.olm> --reprocess-degraded-attachments
+  --attachment-overlay DIR` takes the content of those attachments from such
+  a folder and reprocesses only the emails it covers. Email bodies are not
+  touched.
 
 ## [0.5.0a1] - Unreleased
 

@@ -31,6 +31,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _add_reprocessing_arguments(parser)
     _add_common_arguments(parser)
     args = parser.parse_args(argv)
+    if args.attachment_overlay and not args.reprocess_degraded_attachments:
+        parser.error("--attachment-overlay requires --reprocess-degraded-attachments.")
     if _olm_path_required(args) and not args.olm_path:
         parser.error(
             "olm_path is required for ingest, --reingest-bodies, --reingest-metadata, and --reprocess-degraded-attachments."
@@ -127,6 +129,13 @@ def _add_reprocessing_arguments(parser: argparse.ArgumentParser) -> None:
         help="Re-parse mailbox attachments for degraded/unsupported rows and attempt OCR recovery for images.",
     )
     parser.add_argument(
+        "--attachment-overlay",
+        default=None,
+        metavar="DIR",
+        help="With --reprocess-degraded-attachments: take unresolved attachment content from a "
+        "'mailarium mailbox fetch-attachments' folder and reprocess only the emails it covers.",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Force re-parse all emails (use with --reingest-bodies to overwrite existing body text and headers).",
@@ -187,6 +196,7 @@ def _run_maintenance_command(args: argparse.Namespace) -> bool:
                 sqlite_path=args.sqlite_path,
                 batch_size=args.batch_size,
                 force=args.force,
+                attachment_overlay_dir=args.attachment_overlay,
             )
         )
     if args.reembed:

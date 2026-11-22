@@ -466,11 +466,25 @@ def _docx_extractor(document_cls, stream):
         stream: A file-like object containing DOCX data.
 
     Returns:
-        The extracted text joined from all non-empty paragraphs.
+        The text of all non-empty paragraphs and table rows in document order. Forms keep their content in
+        tables, so skipping tables would leave only the headings.
     """
     doc = document_cls(stream)
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-    return "\n".join(paragraphs).strip()
+    lines: list[str] = []
+    for block in doc.iter_inner_content():
+        if not hasattr(block, "rows"):
+            if block.text.strip():
+                lines.append(block.text)
+            continue
+        for row in block.rows:
+            cells: list[str] = []
+            for cell in row.cells:  # a merged cell is returned once per grid column it spans
+                text = " ".join(cell.text.split())
+                if text and text not in cells:
+                    cells.append(text)
+            if cells:
+                lines.append(" | ".join(cells))
+    return "\n".join(lines).strip()
 
 
 def _xlsx_extractor(load_workbook, stream):

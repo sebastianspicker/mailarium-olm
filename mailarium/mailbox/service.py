@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from .accounts import GatewayFactory, MailboxAccounts
+from .attachment_fetch import fetch_missing_attachments
 from .execution import ProposalExecutor
 from .policy import MailboxRuntimePolicy
 from .proposals import ProposalPolicy
@@ -115,6 +116,10 @@ class MailboxService:
             until_complete=until_complete,
             defer_indexing=defer_indexing,
         )
+
+    def fetch_missing_attachments(self, account_id: str, *, out_dir: str, folders: Iterable[str] = ()) -> dict[str, Any]:
+        """Download unresolved OLM attachments from EWS into *out_dir* without changing the archive or mailbox."""
+        return fetch_missing_attachments(self._accounts, self.db, self.policy, account_id, out_dir=out_dir, folders=folders)
 
     def triage(self, account_id: str, *, folders: Iterable[str] = (), create_proposals: bool = False) -> list[dict[str, Any]]:
         """Generate deterministic unread-message suggestions from synchronized state."""
