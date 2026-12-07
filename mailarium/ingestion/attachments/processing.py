@@ -105,6 +105,8 @@ def _attachments_safe_for_stale_cleanup(email: Any) -> bool:
         if state == "extraction_failed" and reason in {
             "attachment_payload_unavailable",
             "attachment_payload_extraction_failed",
+            # Its chunks may come from content recovered outside the export (an attachment overlay).
+            "attachment_payload_unresolved",
         }:
             return False
     return True

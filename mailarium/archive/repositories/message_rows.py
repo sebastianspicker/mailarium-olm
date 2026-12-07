@@ -584,6 +584,16 @@ def _attachment_persistence_rows(
 ) -> tuple[tuple[object, ...], list[tuple]]:
     """Convert attachment objects into normalized rows for replacement persistence."""
     attachment_id, content_sha256 = ensure_attachment_identity(att)
+    if att.get("failure_reason") == "attachment_payload_unresolved" and existing.get("extracted_text"):
+        # The export still has no payload, but the text was recovered from another source: keep it usable.
+        stored_state = str(existing.get("extraction_state") or "")
+        att = {
+            **att,
+            "extraction_state": stored_state if stored_state not in ("", "extraction_failed") else "text_extracted",
+            "evidence_strength": existing.get("evidence_strength") or "strong_text",
+            "failure_reason": "",
+            "surfaces": None,
+        }
     extracted_text = str(_attachment_value(att, existing, "extracted_text"))
     normalized_text = str(_attachment_value(att, existing, "normalized_text"))
     if extracted_text and not normalized_text:

@@ -50,6 +50,9 @@ and this project follows semantic versioning principles for public interfaces.
   only.
 - A recovered attachment no longer keeps the failure reason stored for it
   before; a fresh extraction result replaces it.
+- Reprocessing an email without the folder its attachment content came from
+  no longer marks the recovered attachments as failed or deletes their
+  vectors.
 - Attachment text extracted during ingest and `--reprocess-degraded-attachments`
   is stored on the attachment it came from. When an earlier attachment of the
   same email had no content in the OLM export, the text of the following
