@@ -80,7 +80,7 @@ Why:
 
 ## Runtime Summary and Diagnostics
 
-The repo now exposes a resolved-runtime summary in two places:
+Mailarium exposes a resolved-runtime summary in two places:
 
 - ingestion startup logs
 - MCP diagnostics via `email_admin(action="diagnostics")`
@@ -110,10 +110,13 @@ uv run python scripts/benchmark.py --rows 2000 --batch-size 100 --repetitions 3
 
 It prints JSON with seeded input sizes, Python and dependency versions, timing
 samples, medians and ranges, SQL statement counts, and full-index checksum
-counts. Each vector run uses a fresh temporary archive. Immediate and deferred
-checkpoint runs use identical inputs; warm-query measurements follow an
-integrity check and an untimed query. Duplicate-detection measurements exclude
-n-gram construction and use dissimilar bodies sharing one subject.
+counts. Method details:
+
+- Each vector run uses a fresh temporary archive.
+- Immediate and deferred checkpoint runs use identical inputs.
+- Warm-query measurements follow an integrity check and an untimed query.
+- Duplicate-detection measurements exclude n-gram construction and use
+  dissimilar bodies sharing one subject.
 
 The [2026-09-08 comparison](benchmarks/optimization-2026-09-08.json) records
 three runs on Darwin arm64 with Python 3.14.7 and the locked dependencies.
@@ -181,4 +184,5 @@ SPACY_AUTO_DOWNLOAD=0
 Pre-seed the required Hugging Face and spaCy models before disconnecting the
 machine. When the local spaCy model is missing and automatic download is
 disabled by both controls, entity extraction falls back to the built-in regex
-extractor.
+extractor. The full offline procedure is in
+[Operations: Offline operation](OPERATIONS.md#offline-operation).

@@ -2,7 +2,7 @@
 
 Mailarium is alpha software maintained on a best-effort basis.
 
-- Setup, usage, and troubleshooting: [`docs/README.md`](docs/README.md)
+- Setup, usage, and troubleshooting: [`docs/OPERATIONS.md`](docs/OPERATIONS.md)
 - Questions not answered by the docs: use the GitHub usage-question form with
   a synthetic scenario and sanitized diagnostics
 - Reproducible defects: use the GitHub bug-report form with synthetic data

@@ -41,6 +41,8 @@ must use synthetic content only.
 uv run python scripts/verify.py fast
 ```
 
+3. State every skipped check and why.
+
 Use `uv run python scripts/verify.py pr` when the change needs type checking,
 offline and native ingestion, security,
 dependency, or privacy evidence. Reserve
@@ -61,8 +63,6 @@ The synthetic Pages demo is deployed only by manual workflow dispatch on `main`.
 Set the repository's Pages source to **GitHub Actions** before publishing these
 workflow changes. Legacy branch-based Pages publishing bypasses workflow gates
 and can still deploy on a push; changing the workflow alone does not disable it.
-
-3. State every skipped check and why.
 
 Do not commit runtime data, generated exports, model artifacts, private logs,
 or tool state. Do not expose Streamlit or MCP beyond a trusted local boundary.
