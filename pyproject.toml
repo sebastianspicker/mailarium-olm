@@ -88,7 +88,6 @@ ews-ntlm = [
 ]
 dev = [
     "pytest>=9.0.3",  # CVE-2025-71176 fixed in 9.0.3
-    "coverage>=7.13.0",
     "ruff>=0.14.0",
     "mypy>=1.11.0",
     "lxml-stubs>=0.5.0",
@@ -128,14 +127,6 @@ ignore = [
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
-
-[tool.pytest.ini_options]
-filterwarnings = [
-    "ignore:Flat-flag usage is deprecated\\..*:DeprecationWarning",
-    "ignore:builtin type SwigPyPacked has no __module__ attribute:DeprecationWarning",
-    "ignore:builtin type SwigPyObject has no __module__ attribute:DeprecationWarning",
-    "ignore:builtin type swigvarlink has no __module__ attribute:DeprecationWarning",
-]
 
 [tool.mypy]
 python_version = "3.14"

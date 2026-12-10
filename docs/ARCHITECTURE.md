@@ -80,7 +80,7 @@ Where in the code:
 | `mailarium/mailbox/` | `MailboxService` (`service.py`) composes account configuration (`accounts.py`), selected-folder sync (`sync.py`), the read-only download of unresolved OLM attachments (`attachment_fetch.py`), immutable proposals (`proposals.py`, `ProposalPolicy`), and controlled execution (`execution.py`, `ProposalExecutor`); `policy.py` holds process gates and limits; `ews/` is the bounded HTTPS SOAP transport. |
 | `mailarium/interfaces/` | `runtime.py` (`ApplicationRuntime`, long-lived composition); `presentation.py` (result serialization shared by CLI and MCP); `cli/` (entry points, parser, dependencies, and command families under `cli/commands/`); `mcp/` (server, runtime state, instance lock, input models under `mcp/models/`, tools under `mcp/tools/`); `web/` (Streamlit app and pages). |
 | Root modules | `cli.py`, `ingest.py`, `mcp_server.py`, `__main__.py`, and `web_app.py` are launchers for the documented invocations and import only `mailarium.interfaces`. |
-| `scripts/` | Architecture policy, verification profiles, coverage floors, smokes, operations helpers, and release tooling, including the publication privacy scanner under `scripts/release/privacy/` (not part of the wheel). |
+| `scripts/` | Architecture policy, verification profiles, smokes, operations helpers, and release tooling, including the publication privacy scanner under `scripts/release/privacy/` (not part of the wheel). |
 
 ## Dependency direction
 

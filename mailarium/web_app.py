@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from mailarium.interfaces.web.app import invalidate_runtime_cache, main
-
-__all__ = ["invalidate_runtime_cache"]
+from mailarium.interfaces.web.app import main
 
 if __name__ == "__main__":
     main()

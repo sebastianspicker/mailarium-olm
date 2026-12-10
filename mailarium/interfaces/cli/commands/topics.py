@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import logging
 import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
     from mailarium.interfaces.cli.dependencies import CliDependencies
-
-logger = logging.getLogger(__name__)
 
 
 def run(args: argparse.Namespace, dependencies: CliDependencies) -> None:

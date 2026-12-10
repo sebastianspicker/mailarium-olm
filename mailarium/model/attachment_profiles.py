@@ -7,8 +7,6 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-SOURCE_FORMAT_INGESTION_MATRIX_VERSION = "1"
-
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"})
 
 """Image attachment extensions shared by ingestion and retrieval adapters."""

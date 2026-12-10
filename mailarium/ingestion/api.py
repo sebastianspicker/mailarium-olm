@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 from mailarium.ingestion.chunker import chunk_attachment, chunk_email
-from mailarium.ingestion.ingest_embed_pipeline import _EmbedPipeline, _exchange_entities_from_email
+from mailarium.ingestion.ingest_embed_pipeline import _EmbedPipeline
 from mailarium.ingestion.olm.parser import parse_olm
 from mailarium.platform.settings import get_settings, resolve_runtime_summary, should_enable_image_embedding
 
@@ -45,7 +45,6 @@ def production_ingest_dependencies(
         hash_file_sha256=_hash_file_sha256,
         resolve_entity_extractor=_resolve_entity_extractor,
         resolve_entity_extractor_provenance=_resolve_entity_extractor_provenance,
-        exchange_entities_from_email=_exchange_entities_from_email,
         embed_pipeline_cls=_EmbedPipeline,
         make_progress_bar=_make_progress_bar,
         build_runtime=build_runtime,
@@ -194,9 +193,6 @@ class _NoOpProgressBar:
 
     def close(self) -> None:
         """Satisfy the progress reporter close protocol."""
-
-    def set_postfix(self, **kwargs: Any) -> None:
-        """Accept progress metadata without rendering it."""
 
 
 def _make_progress_bar(total: int | None, desc: str = "", unit: str = "it") -> Any:

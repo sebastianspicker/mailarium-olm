@@ -101,8 +101,6 @@ class SentimentResult:
 
     sentiment: str  # "positive", "negative", or "neutral"
     score: float  # -1.0 to 1.0
-    positive_count: int
-    negative_count: int
 
 
 def _tokenize(text: str) -> list[str]:
@@ -121,11 +119,11 @@ def analyze(text: str) -> SentimentResult:
         text: Input text to analyze.
 
     Returns:
-        SentimentResult with sentiment label, score, and word counts.
+        SentimentResult with sentiment label and score.
     """
     tokens = _tokenize(text)
     if not tokens:
-        return SentimentResult(sentiment="neutral", score=0.0, positive_count=0, negative_count=0)
+        return SentimentResult(sentiment="neutral", score=0.0)
 
     positive_count, negative_count = _sentiment_counts(tokens)
 
@@ -140,12 +138,7 @@ def analyze(text: str) -> SentimentResult:
     else:
         sentiment = "neutral"
 
-    return SentimentResult(
-        sentiment=sentiment,
-        score=round(score, 4),
-        positive_count=positive_count,
-        negative_count=negative_count,
-    )
+    return SentimentResult(sentiment=sentiment, score=round(score, 4))
 
 
 def _sentiment_counts(tokens: list[str]) -> tuple[int, int]:

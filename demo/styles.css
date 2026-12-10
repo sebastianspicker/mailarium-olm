@@ -60,7 +60,7 @@ button:disabled { cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--pencil); outline-offset: 2px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.register, .field-label.register {
+.register {
   display: block; font-family: var(--font-mono); font-size: var(--t-2xs); letter-spacing: .08em;
   text-transform: uppercase; color: var(--ink-3);
 }

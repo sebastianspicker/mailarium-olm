@@ -41,7 +41,6 @@ class ProductionIngestDependencies:
     hash_file_sha256: Callable[[str], str]
     resolve_entity_extractor: Callable[[bool, bool], Callable[[str, str], list[Any]] | None]
     resolve_entity_extractor_provenance: Callable[[Callable[[str, str], list[Any]] | None], tuple[str, str]]
-    exchange_entities_from_email: Callable[[Any], list[tuple[str, str, str]]]
     embed_pipeline_cls: type[Any]
     make_progress_bar: Callable[..., Any]
     build_runtime: Callable[..., tuple[Any, Any]]

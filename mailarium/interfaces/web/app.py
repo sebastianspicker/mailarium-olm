@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import threading
-import weakref
-
 import streamlit as st
 
 from mailarium.interfaces.runtime import ApplicationRuntime
@@ -25,27 +22,12 @@ SORT_OPTIONS = {
 }
 
 PAGE_SIZE = 20
-_runtime_cache_lock = threading.Lock()
-_runtime_instances: weakref.WeakValueDictionary[tuple[str | None, str | None], ApplicationRuntime] = weakref.WeakValueDictionary()
 
 
 @st.cache_resource
 def get_runtime(vector_index_path: str | None, sqlite_path: str | None = None) -> ApplicationRuntime:
     """Get the cached owner for one Streamlit archive path pair."""
-    runtime = ApplicationRuntime(vector_index_path=vector_index_path, sqlite_path=sqlite_path)
-    with _runtime_cache_lock:
-        _runtime_instances[(vector_index_path, sqlite_path)] = runtime
-    return runtime
-
-
-def invalidate_runtime_cache() -> None:
-    """Close and invalidate cached runtime resources before creating replacements."""
-    with _runtime_cache_lock:
-        runtimes = list(_runtime_instances.values())
-        _runtime_instances.clear()
-    for runtime in runtimes:
-        runtime.close()
-    get_runtime.clear()
+    return ApplicationRuntime(vector_index_path=vector_index_path, sqlite_path=sqlite_path)
 
 
 def _render_non_search_page(page: str, runtime: ApplicationRuntime) -> bool:

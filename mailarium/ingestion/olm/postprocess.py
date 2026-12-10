@@ -200,7 +200,7 @@ def derive_email_enrichments(parts: ParsedEmailParts, source_path: str) -> Parse
         reply_context = extract_reply_context(parts.body_text, parts.body_html, email_type)
 
     try:
-        segments = extract_segments(parts.body_text, parts.body_html, parts.raw_source, email_type)
+        segments = extract_segments(parts.body_text, parts.body_html, parts.raw_source)
     except Exception:  # pragma: no cover - defensive guard for optional enrichment
         logger.exception("Failed to segment conversation body for %s", source_path)
         segments = []

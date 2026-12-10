@@ -14,12 +14,6 @@ from mailarium.model.body_normalization import (
 from .body_recovery import BodyRecovery, classify_body_state
 from .conversation_segments import ConversationSegment
 
-MESSAGE_UID_VERSION = 1
-"""Version of the immutable message UID derivation contract."""
-
-MESSAGE_UID_ALGORITHM = "sha256-v1"
-"""Algorithm identifier persisted implicitly by the current UID values."""
-
 _RE_FW_PREFIX = re.compile(
     r"^(RE|AW|FW|WG|SV|VS|Antw|Doorst)\s*:\s*",
     re.IGNORECASE,

@@ -42,6 +42,12 @@ and this project follows semantic versioning principles for public interfaces.
   model save/load (pickle), and superseded HTML regexes. The unused coverage
   floor script `scripts/check_critical_coverage.py` is gone; `verify.py pr`
   runs a local `tests/` suite when one is present.
+- Removed further dead code: unused helpers, constants, loggers, package
+  re-exports, dataclass fields and parameters, the never-called
+  `invalidate_runtime_cache()` web hook, CSS rules no markup can match, the
+  unreferenced `scripts/ops/private_runtime_current_env.sh`, the unused
+  `coverage` dev dependency, stale pytest warning filters, and
+  `ALPHA_KNOWN_ISSUES.md`.
 
 ### Fixed
 

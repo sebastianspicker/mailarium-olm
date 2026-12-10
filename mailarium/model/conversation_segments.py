@@ -485,7 +485,7 @@ def _extract_text_segments(core: str, source_surface: str) -> list[ConversationS
     return segments
 
 
-def extract_segments(body_text: str, body_html: str, raw_source: str, email_type: str) -> list[ConversationSegment]:
+def extract_segments(body_text: str, body_html: str, raw_source: str) -> list[ConversationSegment]:
     """Split an email body into authored, quoted, and structural segments."""
     if body_html.strip():
         html_segments = _extract_html_blockquote_segments(body_html)

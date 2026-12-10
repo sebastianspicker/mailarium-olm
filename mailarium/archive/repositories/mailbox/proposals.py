@@ -319,7 +319,6 @@ class MailboxProposalRepository(MailboxSessionRepository):
             return MailboxActionClaim(
                 self.get_proposal(proposal_id, cur=cur),
                 attempt_id,
-                _stamp(when),
                 execution_deadline,
             )
 

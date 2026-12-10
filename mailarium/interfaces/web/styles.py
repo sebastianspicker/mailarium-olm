@@ -266,9 +266,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 [data-testid="stDataFrame"] { filter:var(--grid-filter); }
 [data-testid="stSpinner"], [data-testid="stSpinner"] p { color:var(--ink-2); font-size:var(--t-sm); }
 hr { border-color:var(--rule) !important; margin:var(--s-5) 0 !important; }
-[data-testid="stMetric"] { border-top:1px solid var(--rule); padding-top:var(--s-3); }
-[data-testid="stMetricLabel"] p { font-family:var(--font-mono) !important; font-size:var(--t-2xs) !important; letter-spacing:.08em; text-transform:uppercase; color:var(--ink-3) !important; }
-[data-testid="stMetricValue"], [data-testid="stMetricValue"] div { font-family:var(--font-text) !important; font-size:var(--t-2xl) !important; color:var(--ink) !important; font-variant-numeric:lining-nums tabular-nums; }
 
 /* Chips: machine-stated context, never colored */
 .search-control-chips, .result-context { display:flex; flex-wrap:wrap; gap:var(--s-2); }
@@ -322,11 +319,10 @@ hr { border-color:var(--rule) !important; margin:var(--s-5) 0 !important; }
     white-space:normal; overflow-wrap:anywhere; padding:var(--s-5) 0; max-width:var(--measure);
     font-variant-numeric:oldstyle-nums proportional-nums; hanging-punctuation:first;
 }
-.document-body.is-empty, .document-body .is-empty { font-family:var(--font-ui); font-size:var(--t-sm); color:var(--caution); }
+.document-body .is-empty { font-family:var(--font-ui); font-size:var(--t-sm); color:var(--caution); }
 .quoted-history { display:block; margin:var(--s-3) 0 0; padding:var(--s-2) 0 var(--s-2) var(--s-4); border-left:1px solid var(--rule-strong); color:var(--ink-3); font-size:var(--t-md); }
 .quoted-history .register { margin-bottom:var(--s-1); user-select:none; }
 .pencil-mark { background:none; color:inherit; text-decoration:underline; text-decoration-color:var(--pencil); text-decoration-thickness:2px; text-underline-offset:.22em; text-decoration-skip-ink:none; }
-.provenance-highlight { background:var(--pencil-soft); color:var(--ink); }
 .document-attachments { border-top:1px solid var(--rule); padding-top:var(--s-3); max-width:var(--measure); }
 .document-attachments ul { list-style:none; margin:var(--s-2) 0 0; padding:0; }
 .document-attachment { display:flex; gap:var(--s-3); align-items:baseline; padding:var(--s-1) 0; overflow-wrap:anywhere; font-size:var(--t-sm); color:var(--ink-2); }
@@ -389,8 +385,6 @@ hr { border-color:var(--rule) !important; margin:var(--s-5) 0 !important; }
 .evidence-status::before { content:"≡ "; }
 .evidence-status.is-unmatched { color:var(--caution); }
 .evidence-status.is-unmatched::before { content:"≠ "; }
-.relevance-scale { letter-spacing:.12em; color:var(--ink-2); }
-.relevance-scale span { color:var(--rule-strong); }
 .category-tag { font-family:var(--font-mono); font-size:var(--t-2xs); text-transform:uppercase; letter-spacing:.08em; color:var(--ink-2); }
 .ledger-empty { border-top:1px solid var(--rule); padding:var(--s-6) 0; color:var(--ink-2); max-width:var(--measure); }
 .ledger-empty strong { display:block; font-family:var(--font-text); font-weight:400; font-size:var(--t-xl); color:var(--ink); margin-bottom:var(--s-2); }
@@ -509,9 +503,6 @@ table.register-table { width:100%; border-collapse:collapse; font-size:var(--t-s
 def build_style_css(theme: str = "night") -> str:
     """Build one consistent token-driven stylesheet for all local web workflows."""
     return _CSS.replace("__TOKENS__", _theme_tokens(theme))
-
-
-STYLE_CSS = build_style_css()
 
 
 def inject_styles(*, theme: str = "night") -> None:

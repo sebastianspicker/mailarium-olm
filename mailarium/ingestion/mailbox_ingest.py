@@ -68,9 +68,7 @@ class MailboxIngestResult:
     inserted: bool = False
     content_changed: bool = False
     metadata_changed: bool = False
-    tombstoned: bool = False
     indexed_chunks: int = 0
-    possible_duplicate: bool = False
 
 
 def canonical_uid_for_record(record: MailboxMessageRecord, *, db: ArchiveDatabase, store: MailboxSourceStore) -> tuple[str, bool]:
@@ -200,7 +198,7 @@ def mailbox_record_to_email(record: MailboxMessageRecord, canonical_uid: str) ->
         recipient_identity_source="ews",
         canonical_uid_override=canonical_uid,
     )
-    email.segments = extract_segments(record.body_text, record.body_html, "ews", email.email_type)
+    email.segments = extract_segments(record.body_text, record.body_html, "ews")
     return email
 
 
@@ -308,9 +306,7 @@ def _prepare_record_projection(
     canonical_uid, possible_duplicate = canonical_uid_for_record(record, db=db, store=store)
     if record.is_tombstone:
         _persist_tombstone(record, store)
-        return _PreparedProjection(
-            None, None, MailboxIngestResult(canonical_uid, tombstoned=True, possible_duplicate=possible_duplicate)
-        )
+        return _PreparedProjection(None, None, MailboxIngestResult(canonical_uid))
 
     email, existing, source_row, content_hash, source_folders, canonical_preexisting = _prepare_mailbox_projection(
         record, canonical_uid, db=db, store=store
@@ -365,7 +361,6 @@ def _prepare_record_projection(
             inserted=inserted,
             content_changed=content_changed,
             metadata_changed=metadata_changed,
-            possible_duplicate=possible_duplicate,
         ),
         needs_finalization,
     )

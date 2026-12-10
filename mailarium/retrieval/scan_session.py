@@ -26,7 +26,6 @@ class CandidateInfo:
     label: str
     phase: int
     score: float
-    added_at: float = field(default_factory=time.time)
 
 
 @dataclass

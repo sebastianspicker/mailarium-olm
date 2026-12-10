@@ -24,9 +24,7 @@ python -m streamlit run mailarium/web_app.py --server.address 127.0.0.1
 which validates optional path overrides, obtains one cached
 `ApplicationRuntime` for the path pair, and passes runtime-owned services to
 the web adapters. Pages do not open their own archive databases, search
-engines, or mailbox services. Call
-`mailarium.web_app.invalidate_runtime_cache()` when a code path must close
-and replace cached runtimes.
+engines, or mailbox services.
 
 The navigation destinations are:
 

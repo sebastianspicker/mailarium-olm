@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 
 from ..sql import validate_sql_identifier as _validate_sql_identifier
 from .migrations import apply_pending_migrations_impl
-
-logger = logging.getLogger(__name__)
 
 
 def _table_columns(cur: sqlite3.Cursor, table: str) -> set[str]:

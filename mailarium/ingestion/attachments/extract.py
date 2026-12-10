@@ -10,19 +10,12 @@ import tempfile
 from pathlib import Path
 
 from mailarium.model.attachment_identity import DEFAULT_ATTACHMENT_OCR_LANG
-from mailarium.model.attachment_profiles import (
-    IMAGE_EXTENSIONS,
-    SOURCE_FORMAT_INGESTION_MATRIX_VERSION,
-    attachment_format_profile,
-    extraction_quality_profile,
-)
+from mailarium.model.attachment_profiles import attachment_format_profile
 from mailarium.platform.settings import env_int
 
 from .text import (
     _ARCHIVE_INVENTORY_HEADER,
     _ARCHIVE_TEXT_HEADER,
-    MAX_EXTRACTED_CHARS,
-    _decode_text_bytes,
     _dispatch_extension,
     _docx_extractor,
     _extract_html,
@@ -30,7 +23,6 @@ from .text import (
     _extract_ods,
     _extract_plain_text,
     _extract_text_with_dispatch,
-    _get_extension,
     _optional_extract,
     _pdf_extractor,
     _pptx_extractor,
@@ -213,11 +205,6 @@ def pdf_ocr_available() -> bool:
     return image_ocr_available() and bool(shutil.which("pdftoppm"))
 
 
-def attachment_ocr_available() -> bool:
-    """Return whether any supported attachment OCR path is available."""
-    return image_ocr_available() or pdf_ocr_available()
-
-
 def attachment_ocr_available_for(filename: str, *, mime_type: str | None = None) -> bool:
     """Return whether OCR is available for this specific attachment format."""
     ext = _dispatch_extension(filename, mime_type)
@@ -367,12 +354,8 @@ def classify_text_extraction_state(filename: str, text: str, *, ocr_used: bool =
 
 
 __all__ = [
-    "IMAGE_EXTENSIONS",
-    "MAX_EXTRACTED_CHARS",
-    "SOURCE_FORMAT_INGESTION_MATRIX_VERSION",
     "_ARCHIVE_INVENTORY_HEADER",
     "_ARCHIVE_TEXT_HEADER",
-    "_decode_text_bytes",
     "_dispatch_extension",
     "_docx_extractor",
     "_extract_docx",
@@ -384,7 +367,6 @@ __all__ = [
     "_extract_pptx",
     "_extract_text_with_dispatch",
     "_extract_xlsx",
-    "_get_extension",
     "_get_image_embedder",
     "_image_embedder",
     "_optional_extract",
@@ -393,7 +375,6 @@ __all__ = [
     "_truncate",
     "_xlsx_extractor",
     "attachment_format_profile",
-    "attachment_ocr_available",
     "attachment_ocr_available_for",
     "attachment_supports_ocr",
     "classify_text_extraction_state",
@@ -403,7 +384,6 @@ __all__ = [
     "extract_pdf_text_ocr",
     "extract_text",
     "extract_text_with_reason",
-    "extraction_quality_profile",
     "image_ocr_available",
     "is_image_attachment",
     "pdf_ocr_available",

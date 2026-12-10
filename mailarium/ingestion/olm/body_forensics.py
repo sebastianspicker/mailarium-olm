@@ -16,7 +16,6 @@ class ForensicBody:
 
     text: str
     source: str
-    raw_headers: dict[str, str]
     content_hash: str
 
 
@@ -31,8 +30,6 @@ def extract_source_headers(raw_source: str) -> dict[str, str]:
 
 def render_forensic_text(raw_body_text: str, raw_body_html: str, raw_source: str) -> ForensicBody:
     """Build a visible-text forensic body without retrieval-specific stripping."""
-    headers = extract_source_headers(raw_source)
-
     if raw_body_text.strip():
         if looks_like_html(raw_body_text):
             text = html_to_text(raw_body_text)
@@ -59,4 +56,4 @@ def render_forensic_text(raw_body_text: str, raw_body_html: str, raw_source: str
         source = ""
 
     content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return ForensicBody(text=text, source=source, raw_headers=headers, content_hash=content_hash)
+    return ForensicBody(text=text, source=source, content_hash=content_hash)

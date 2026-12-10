@@ -7,7 +7,6 @@ PDF output requires the optional ``weasyprint`` package.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +17,6 @@ from .formatting import resolve_body_for_render, write_html_or_pdf
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
-logger = logging.getLogger(__name__)
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 

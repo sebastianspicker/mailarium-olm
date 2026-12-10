@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +17,6 @@ if TYPE_CHECKING:
 
     from .network_analysis import CommunicationNetwork
 
-logger = logging.getLogger(__name__)
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 
@@ -116,7 +114,7 @@ class DossierGenerator:
         )
         custody_events = self._db.custody.get_custody_chain(limit=500) if include_custody else []
         glossary = GENERAL_CATEGORY_GLOSSARY
-        stats = self._compute_summary_stats(enriched_items, source_emails, glossary)
+        stats = self._compute_summary_stats(enriched_items, glossary)
         scope = self._build_scope_data(category, min_relevance)
 
         template_vars = {
@@ -137,11 +135,9 @@ class DossierGenerator:
             "custody_events": custody_events,
         }
 
-        # Render HTML without embedded hash, then compute sha256 of the final
-        # document.  The hash is returned in the API response only - embedding
-        # a document's own hash inside itself creates an unverifiable
-        # self-referential value.  With this approach, sha256(html) == dossier_hash.
-        template_vars["dossier_hash"] = ""
+        # The hash is returned in the API response only - embedding a document's
+        # own hash inside itself creates an unverifiable self-referential value.
+        # With this approach, sha256(html) == dossier_hash.
         html = self._render_template(template_vars)
         dossier_hash = hashlib.sha256(html.encode("utf-8")).hexdigest()
 
@@ -309,7 +305,6 @@ class DossierGenerator:
     @staticmethod
     def _compute_summary_stats(
         enriched_items: list[dict[str, Any]],
-        source_emails: list[dict[str, Any]],
         glossary: dict[str, str],
     ) -> dict[str, Any]:
         """Compute category counts, date range, glossary, verification data, and evidence index."""
@@ -390,7 +385,6 @@ class DossierGenerator:
             "has_evidence": bool(items),
             "all_verified": all_verified,
             "unverified_count": unverified,
-            "verification_banner_class": "banner-ok" if all_verified else "banner-warn",
         }
 
     @staticmethod

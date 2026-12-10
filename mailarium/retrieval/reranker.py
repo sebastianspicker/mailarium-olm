@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .models import SearchResult
 
-logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL = "BAAI/bge-reranker-v2-m3"
 

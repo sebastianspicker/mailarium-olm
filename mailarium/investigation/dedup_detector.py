@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 from collections.abc import Iterable, Iterator
@@ -11,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
-logger = logging.getLogger(__name__)
 
 _DEFAULT_THRESHOLD = 0.85
 _NGRAM_SIZE = 3

@@ -92,7 +92,6 @@ class MailboxActionClaim:
 
     proposal: MailboxActionProposal
     attempt_id: int
-    claimed_at: str
     execution_deadline: str
 
 
