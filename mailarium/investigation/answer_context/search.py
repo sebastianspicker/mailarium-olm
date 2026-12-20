@@ -15,14 +15,12 @@ def _search_across_query_lanes(
     query_lanes: list[str],
     top_k: int,
     scan_id: str | None = None,
-    lane_top_k: int | None = None,
     reserve_per_lane: int = 1,
     bank_limit: int = 20,
 ) -> tuple[list[Any], list[dict[str, Any]], dict[str, Any]]:
     """Route empty, single-lane, and multi-lane searches while enforcing lane and merge budgets."""
     if not query_lanes:
         return [], [], {}
-    lane_search_top_k = max(top_k, int(lane_top_k or top_k))
     if len(query_lanes) == 1:
         return _search_single_lane(
             retriever=retriever,
@@ -30,7 +28,7 @@ def _search_across_query_lanes(
             query_lanes=query_lanes,
             top_k=top_k,
             scan_id=scan_id,
-            lane_search_top_k=lane_search_top_k,
+            lane_search_top_k=top_k,
             bank_limit=bank_limit,
         )
     return _search_multi_lane(
@@ -39,7 +37,7 @@ def _search_across_query_lanes(
         query_lanes=query_lanes,
         top_k=top_k,
         scan_id=scan_id,
-        lane_search_top_k=lane_search_top_k,
+        lane_search_top_k=top_k,
         bank_limit=bank_limit,
         reserve_per_lane=reserve_per_lane,
     )

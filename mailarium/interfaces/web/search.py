@@ -63,7 +63,16 @@ def render_search_page(*, retriever: Any, sort_options: dict[str, str], page_siz
 
     results, sort_value, filters, page, page_results, total_pages = _prepare_search_results(sort_options, page_size, results)
     _render_search_thread(retriever)
-    _render_search_footer(retriever, page_size, results, sort_value, filters, page, page_results, total_pages)
+    render_search_workspace(
+        retriever=retriever,
+        results=results,
+        page_results=page_results,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        filters=filters,
+        sort_value=sort_value,
+    )
 
 
 def _init_search_state() -> None:
@@ -433,29 +442,6 @@ def _thread_email_html(index: int, result: Any) -> str:
         f"<span class='num'>{html_escape(str(metadata.get('date', '?'))[:10])}</span>"
         f"<span class='thread-email-subject'>{html_escape(str(metadata.get('subject', '?')))}</span>"
         f"</div><div class='thread-email-body'>{_document_body_html(body)}</div>{truncated}</div>"
-    )
-
-
-def _render_search_footer(
-    retriever: Any,
-    page_size: int,
-    results: list[Any],
-    sort_value: str,
-    filters: dict[str, Any],
-    page: int,
-    page_results: list[Any],
-    total_pages: int,
-) -> None:
-    """Render the search workspace with pagination and export controls."""
-    render_search_workspace(
-        retriever=retriever,
-        results=results,
-        page_results=page_results,
-        page=page,
-        page_size=page_size,
-        total_pages=total_pages,
-        filters=filters,
-        sort_value=sort_value,
     )
 
 

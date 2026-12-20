@@ -215,7 +215,6 @@ class AttachmentRepository(ArchiveRepository):
             params.extend([f"%{_escape_like(sender)}%", f"%{_escape_like(sender)}%"])
         where_managere = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
-        # Get total count
         total = self.conn.execute("SELECT COUNT(*) AS cnt" + from_managere + where_managere, params).fetchone()["cnt"]
 
         rows = self.conn.execute(

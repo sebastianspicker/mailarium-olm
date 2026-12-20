@@ -114,10 +114,8 @@ class WritingAnalyzer:
         sentences = _split_sentences(text)
         sentence_count = max(len(sentences), 1)
 
-        # Average sentence length
         avg_sentence_length = word_count / sentence_count
 
-        # Average word length
         total_chars = sum(len(w) for w in words)
         avg_word_length = total_chars / word_count if word_count else 0.0
 

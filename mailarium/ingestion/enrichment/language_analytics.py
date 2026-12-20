@@ -7,22 +7,12 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
+from mailarium.model.data_shapes import compact as _normalized_text
+
 from .language_detector import detect_language_details
 from .sentiment_analyzer import analyze as analyze_sentiment
 
 _ENTITY_TEXT_MAX_CHARS = max(2_000, int(os.environ.get("ENTITY_TEXT_MAX_CHARS", "12000")))
-
-
-def _normalized_text(value: Any) -> str:
-    """Normalize a value to a compact string.
-
-    Args:
-        value: The value to normalize.
-
-    Returns:
-        The value converted to string with whitespace collapsed and stripped.
-    """
-    return " ".join(str(value or "").split()).strip()
 
 
 def _mapping_value(row: Mapping[str, Any], key: str) -> Any:

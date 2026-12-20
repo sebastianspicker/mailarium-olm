@@ -36,12 +36,7 @@ class EvidenceExporter:
             loader=FileSystemLoader(str(_TEMPLATE_DIR)),
             autoescape=True,
         )
-
-        def _strip_html_safe(value: str | None) -> str:
-            """Strip HTML tags; Jinja autoescape escapes the returned text."""
-            return strip_html_tags(value)
-
-        self._env.filters["strip_html"] = _strip_html_safe
+        self._env.filters["strip_html"] = strip_html_tags
 
     # ── Public API ────────────────────────────────────────────
 
@@ -80,7 +75,6 @@ class EvidenceExporter:
         verified_count = sum(1 for i in items if i.get("verified"))
         total_count = len(items)
 
-        # Date range from evidence items
         dates = [i["date"] for i in items if i.get("date")]
         date_range = {}
         if dates:

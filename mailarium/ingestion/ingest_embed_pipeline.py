@@ -195,7 +195,6 @@ class _EmbedPipeline:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
 
-        self._detailed_timing = False
         self._cooldown = float(os.environ.get("INGEST_BATCH_COOLDOWN", "0"))
         self._wal_checkpoint_interval = int(os.environ.get("INGEST_WAL_CHECKPOINT_INTERVAL", "10"))
 

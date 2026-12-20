@@ -4,10 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-
-def clean_text(value: Any) -> str:
-    """Collapse whitespace and coerce an optional surface value to text."""
-    return " ".join(str(value or "").split()).strip()
+from mailarium.model.data_shapes import compact as clean_text
 
 
 def segment_surface_candidates(email: Any) -> list[tuple[str, str, int | None, str]]:

@@ -78,7 +78,6 @@ def _split_sentences(text: str) -> list[str]:
     """Split text into sentences."""
     if not text:
         return []
-    # Clean up whitespace
     text = re.sub(r"\s+", " ", text).strip()
     sentences: list[str] = []
     start = 0
@@ -119,7 +118,6 @@ def summarize_email(text: str, max_sentences: int = 3) -> str:
 
     _apply_email_position_bias(scores)
 
-    # Select top sentences
     ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
     selected = sorted(ranked[:max_sentences])  # Preserve original order
 
@@ -147,7 +145,6 @@ def summarize_thread(emails: list[dict], max_sentences: int = 5) -> str:
         body = emails[0].get("clean_body", "") or emails[0].get("body", "")
         return summarize_email(body, max_sentences=max_sentences)
 
-    # Combine all email bodies
     all_sentences = _thread_sentences(emails)
 
     if not all_sentences:

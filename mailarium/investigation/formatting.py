@@ -139,11 +139,9 @@ def strip_html_tags(text: str | None) -> str:
         result,
         flags=re.IGNORECASE,
     )
-    # Strip all remaining HTML tags
     result = _HTML_TAG_RE.sub("", result)
     # Decode HTML entities (&amp; → &, &lt; → <, &#8230; → …, etc.)
     result = unescape(result)
-    # Collapse excessive blank lines
     result = _MULTI_BLANK_RE.sub("\n\n", result)
     return result.strip()
 

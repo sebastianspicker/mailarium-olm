@@ -54,9 +54,6 @@ class ReportGenerator:
             "date_range_end": date_end[:10] if date_end else "-",
         }
 
-    def _gather_top_senders(self, limit: int = 15) -> list[dict[str, Any]]:
-        return self._db.queries.top_senders(limit=limit)
-
     def _gather_folders(self) -> list[tuple[str, int]]:
         folder_counts = self._db.queries.folder_counts()
         return sorted(folder_counts.items(), key=lambda x: x[1], reverse=True)
@@ -117,7 +114,7 @@ class ReportGenerator:
             {
                 "title": title,
                 "overview": overview,
-                "top_senders": self._gather_top_senders(),
+                "top_senders": self._db.queries.top_senders(limit=15),
                 "folders": self._gather_folders(),
                 "monthly_volume": self._gather_monthly_volume(),
                 "top_entities": self._gather_top_entities(),

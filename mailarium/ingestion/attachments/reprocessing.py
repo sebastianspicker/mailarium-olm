@@ -151,30 +151,6 @@ def _initialize_reprocess_runtime(request: _ReprocessRequest) -> _ReprocessRunti
         raise
 
 
-def _set_reprocessed_attachment_text(
-    email: Any,
-    *,
-    att_index: int,
-    filename: str,
-    attachment_id: str,
-    content_sha256: str,
-    text: str,
-    state: str,
-    ocr_used: bool,
-) -> str:
-    """Attach recovered text, surfaces, and quality metadata to an attachment."""
-    return _set_extracted_attachment_text_evidence(
-        email,
-        att_index=att_index,
-        filename=filename,
-        attachment_id=attachment_id,
-        content_sha256=content_sha256,
-        text=text,
-        state=state,
-        ocr_used=ocr_used,
-    )
-
-
 def _set_reprocessed_attachment_failure(
     email: Any,
     *,
@@ -243,7 +219,7 @@ def _extract_reprocessed_attachment(
         )
         return []
     state = classify_text_extraction_state(filename, text, ocr_used=ocr_used)
-    normalized = _set_reprocessed_attachment_text(
+    normalized = _set_extracted_attachment_text_evidence(
         email,
         att_index=att_index,
         filename=filename,

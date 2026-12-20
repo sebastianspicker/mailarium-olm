@@ -74,7 +74,6 @@ class MultiVectorEmbedder:
         if not self.model_revision:
             raise ValueError("model_revision is required for a non-default dense embedding model")
         self.device = resolve_device(device)
-        self._sparse_enabled = sparse_enabled
         self.load_mode = resolve_embedding_load_mode(load_mode)
         self.batch_size = batch_size or resolve_embedding_batch_size(self.device)
         self._model: Any | None = None

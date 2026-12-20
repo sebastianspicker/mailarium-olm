@@ -97,7 +97,6 @@ class EmailExporter:
     def _render_thread(self, emails: list[dict], *, render_mode: str = "retrieval") -> str:
         """Render a list of emails using the Jinja2 template."""
         thread_subject = emails[0].get("subject", "(no subject)") if emails else ""
-        # Build date range
         dates = [e.get("date", "") for e in emails if e.get("date")]
         date_range = ""
         if dates:

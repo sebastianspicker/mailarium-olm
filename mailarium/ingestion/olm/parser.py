@@ -158,7 +158,6 @@ def _populate_attachment_contents(
     """Attach bounded archive payloads to parsed attachment metadata in matching order."""
     transient = cast(Any, email)
     transient._attachment_payload_extraction_failed = False
-    transient._attachment_payload_extraction_error = ""
     try:
         root = getattr(email, "_olm_root", None)
         ns = getattr(email, "_olm_ns", None)
@@ -180,7 +179,6 @@ def _populate_attachment_contents(
         )
         email.attachment_contents = []
         transient._attachment_payload_extraction_failed = True
-        transient._attachment_payload_extraction_error = str(exc)
 
 
 def _clear_transient_xml(email: ParsedMessage) -> None:

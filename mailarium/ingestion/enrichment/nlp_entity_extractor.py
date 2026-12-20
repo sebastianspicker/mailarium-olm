@@ -90,7 +90,6 @@ def _normalize_person(text: str) -> str:
     """Normalize a person name for dedup."""
     # Strip titles/prefixes
     parts = text.strip().split()
-    # Remove common titles
     titles = {"mr", "mrs", "ms", "dr", "prof", "sir", "dame", "herr", "frau", "hr", "fr"}
     cleaned = [p for p in parts if p.lower().rstrip(".") not in titles]
     return " ".join(cleaned).lower().strip() if cleaned else text.lower().strip()

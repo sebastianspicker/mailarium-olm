@@ -189,11 +189,6 @@ def _remote_execute_annotations(title: str) -> Any:
     )
 
 
-def _sanitize_tool_text(text: str) -> str:
-    """Sanitize tool text before exposing it."""
-    return sanitize_untrusted_text(text)
-
-
 # ── Tool Module Registration ──────────────────────────────────
 
 
@@ -234,7 +229,7 @@ class ToolDeps:
     remote_sync_annotations = staticmethod(_remote_sync_annotations)
     remote_execute_annotations = staticmethod(_remote_execute_annotations)
     DB_UNAVAILABLE = _DB_UNAVAILABLE
-    sanitize = staticmethod(_sanitize_tool_text)
+    sanitize = staticmethod(sanitize_untrusted_text)
 
 
 def create_mcp_server(state: McpRuntimeState) -> Any:

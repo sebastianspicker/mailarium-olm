@@ -12,11 +12,11 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _AUTH_MODES = frozenset({"ntlm", "basic"})
 
 
-def _env_flag(name: str, *, default: bool = False) -> bool:
+def _env_flag(name: str) -> bool:
     """Read one explicit opt-in boolean without accepting ambiguous values."""
     raw = os.getenv(name)
     if raw is None:
-        return default
+        return False
     return raw.strip().lower() in _TRUE_VALUES
 
 

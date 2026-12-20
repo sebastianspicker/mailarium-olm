@@ -284,7 +284,6 @@ class CommunicationNetwork:
         if not timeline:
             return []
 
-        # Parse dates
         dated_events = _dated_sender_events(timeline)
 
         if not dated_events:

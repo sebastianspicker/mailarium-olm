@@ -130,7 +130,6 @@ def analyze(text: str) -> SentimentResult:
     total = positive_count + negative_count
     score = 0.0 if total == 0 else (positive_count - negative_count) / total
 
-    # Bucket into sentiment labels
     if score > 0.1:
         sentiment = "positive"
     elif score < -0.1:

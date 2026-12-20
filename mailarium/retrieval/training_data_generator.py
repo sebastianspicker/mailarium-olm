@@ -132,12 +132,10 @@ class TrainingDataGenerator:
         for email in self._db.queries.training_email_rows():
             all_emails.append(email)
 
-            # Build sender index
             sender = (email.get("sender_email") or "").lower()
             if sender:
                 sender_index.setdefault(sender, []).append(email)
 
-            # Build threads
             conv_id = email.get("conversation_id")
             if conv_id:
                 threads.setdefault(conv_id, []).append(email)
