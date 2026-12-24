@@ -1,0 +1,15 @@
+{# Building blocks shared by the exports. Every value stays escaped by the environment. #}
+{% macro header(title) %}
+<header class="document-header">
+  {{ wordmark | safe }}
+  <h1>{{ title }}</h1>
+  {{ caller() }}
+</header>
+{% endmacro %}
+
+{% macro quote(text, found) %}<p class="quote"><span class="{{ 'marked' if found else 'not-marked' }}">{{ text }}</span></p>{% endmacro %}
+
+{# The parts are joined without white space, so the text equals the stored text. #}
+{% macro stored_text(text, quotes) %}{% if not text %}(no body text available){% endif %}{% for part, is_quoted in (text or '') | passages(quotes) %}{% if is_quoted %}<mark class="marked">{{ part }}</mark>{% else %}{{ part }}{% endif %}{% endfor %}{% endmacro %}
+
+{% macro quote_status(verified, verified_text, unverified_text) %}<span class="status {{ 'status-ok' if verified else 'status-warn' }}">{{ '\u2713\u2002' ~ verified_text if verified else '\u2717\u2002' ~ unverified_text }}</span>{% endmacro %}

@@ -172,6 +172,11 @@ def relevance_label(value: Any) -> str:
     return f"{relevance} · {RELEVANCE_LABELS[relevance - 1]}"
 
 
+def quote_markup(quote: str, *, verified: bool) -> str:
+    """Mark a quote found in its stored message; underline any other one, so the state is not color alone."""
+    return f"<span class='{'marked' if verified else 'not-marked'}'>{escape(quote)}</span>"
+
+
 def build_register_table_html(rows: Sequence[Mapping[str, Any]], columns: Mapping[str, str], numeric: Iterable[str] = ()) -> str:
     """Render derived rows as an escaped, accessible table; ``columns`` maps row keys to headings."""
     numeric_keys = set(numeric)

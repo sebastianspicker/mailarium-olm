@@ -1,4 +1,9 @@
-# Mailarium
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/wordmark-dark.svg">
+    <img src="docs/brand/wordmark-light.svg" alt="Mailarium" width="263" height="48">
+  </picture>
+</h1>
 
 **Local Outlook OLM archive search with optional Exchange EWS integration.**
 
@@ -166,7 +171,7 @@ are independently started, but they are not separately published packages.
 | `mailarium/investigation/` | Evidence, reports, exports, entities, networks, topics, and threads | No |
 | `mailarium/mailbox/` | EWS accounts, synchronization, proposals, and controlled execution | CLI and MCP operations |
 | `mailarium/interfaces/` | CLI (`cli/`), MCP (`mcp/`), and Streamlit (`web/`) adapters; `runtime.py` composes long-lived resources | `mailarium`, `mailarium-ingest`, MCP, Streamlit |
-| `mailarium/platform/` | Configuration (`settings.py`), runtime paths, validation, and sanitization | No |
+| `mailarium/platform/` | Configuration (`settings.py`), runtime paths, validation, sanitization, and the shared visual design (`design.py`) | No |
 | `mailarium/*.py` | Launchers for `python -m` and Streamlit that delegate to `mailarium/interfaces/` | Entry points |
 | `scripts/` | Architecture policy, verification profiles, smokes, operations, and release tooling (including the publication privacy scanner) | Development tooling |
 | `demo/` | Dependency-free synthetic interface demonstration | Static files only |
@@ -191,7 +196,7 @@ uv run python scripts/verify.py pr
 uv run python scripts/verify.py release
 ```
 
-`fast` runs lock, lint, format, architecture, and static demo checks. `pr` adds
+`fast` runs lock, lint, format, architecture, design asset, and static demo checks. `pr` adds
 typing, offline and
 native ingestion smokes, a core-workflow smoke, security analysis, dependency audit, and privacy
 scanning. `package` covers the Streamlit smoke, build, artifact inspection,

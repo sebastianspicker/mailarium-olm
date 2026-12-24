@@ -3,30 +3,28 @@
 <h2 id="evidence-timeline">Evidence Timeline</h2>
 {% if evidence_items %}
 {% for item in evidence_items %}
-<div class="evidence-item relevance-{{ item.relevance }}" id="evidence-{{ item.evidence_number }}">
-  <div class="evidence-header">
-    <span class="evidence-date"><strong>{{ item.evidence_number }}</strong> &mdash; {{ item.date_formatted }}</span>
-    <span>
-      <span class="badge badge-category badge-{{ item.category }}">{{ item.category }}</span>
-      <span class="relevance-stars" title="Relevance: {{ item.relevance }}/5">{{ item.relevance_stars }}</span>
-      <span class="badge {{ item.verified_class }}">{{ item.verified_text }}</span>
-    </span>
-  </div>
-  <div class="evidence-quote">&ldquo;{{ item.key_quote }}&rdquo;</div>
-  <div class="evidence-meta">
-    <strong>Quote check:</strong> {{ item.quote_match.note }}<br>
-    <strong>Summary:</strong> {{ item.summary }}<br>
-    <strong>From:</strong> {{ item.sender_name | visible }} &lt;{{ item.sender_email | visible }}&gt;<br>
-    {% if item.recipients %}<strong>To:</strong> {{ item.recipients | visible }}<br>{% endif %}
-    <strong>Subject:</strong> {{ item.subject | visible }}<br>
-    {% if item.appendix_ref %}<strong>Source:</strong> Appendix <a href="#appendix-{{ item.appendix_ref }}">{{ item.appendix_ref }}</a><br>{% endif %}
-    {% if item.thread_topic %}<strong>Thread:</strong> {{ item.thread_topic | visible }}<br>{% endif %}
-    {% if item.created_at_formatted %}<strong>Collected:</strong> {{ item.created_at_formatted }}<br>{% endif %}
-    {% if item.has_updated %}<strong>Updated:</strong> {{ item.updated_at_formatted }}<br>{% endif %}
-    <strong>Email UID:</strong> <span style="font-family: monospace; font-size: 10px;">{{ item.email_uid }}</span>
-    {% if item.has_notes %}<br><strong>Notes:</strong> {{ item.notes }}{% endif %}
-  </div>
-</div>
+<article class="finding" id="evidence-{{ item.evidence_number }}">
+  <h3>{{ item.evidence_number }}, {{ item.date_formatted }}</h3>
+  <p class="finding-facts">
+    {{ parts.quote_status(item.verified, item.verified_text, item.verified_text) }}
+    <span>Category: {{ item.category }}</span>
+    <span>Relevance: {{ item.relevance }} of 5</span>
+  </p>
+  {{ parts.quote(item.key_quote, item.quote_match.literal) }}
+  <p><strong>Summary:</strong> {{ item.summary }}</p>
+  {% if item.has_notes %}<p><strong>Notes:</strong> {{ item.notes }}</p>{% endif %}
+  <dl class="fields">
+    <dt>Quote check</dt><dd>{{ item.quote_match.note }}</dd>
+    <dt>From</dt><dd>{{ item.sender_name | visible }} &lt;{{ item.sender_email | visible }}&gt;</dd>
+    {% if item.recipients %}<dt>To</dt><dd>{{ item.recipients | visible }}</dd>{% endif %}
+    <dt>Subject</dt><dd>{{ item.subject | visible }}</dd>
+    {% if item.appendix_ref %}<dt>Source</dt><dd>Appendix <a href="#appendix-{{ item.appendix_ref }}">{{ item.appendix_ref }}</a></dd>{% endif %}
+    {% if item.thread_topic %}<dt>Thread</dt><dd>{{ item.thread_topic | visible }}</dd>{% endif %}
+    {% if item.created_at_formatted %}<dt>Collected</dt><dd>{{ item.created_at_formatted }}</dd>{% endif %}
+    {% if item.has_updated %}<dt>Updated</dt><dd>{{ item.updated_at_formatted }}</dd>{% endif %}
+    <dt>Email UID</dt><dd class="identifier">{{ item.email_uid }}</dd>
+  </dl>
+</article>
 {% endfor %}
 {% else %}
 <p>No evidence items match the specified filters.</p>

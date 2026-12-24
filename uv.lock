@@ -1190,7 +1190,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = "==1.9.1" },
     { name = "sentence-transformers", specifier = "==6.2.0" },
     { name = "spacy", marker = "extra == 'nlp'", specifier = "==3.8.16" },
-    { name = "streamlit", specifier = ">=1.54.0" },
+    { name = "streamlit", specifier = ">=1.68.0" },
     { name = "textstat", specifier = ">=0.7.0" },
     { name = "torch", specifier = "==2.14.1" },
     { name = "tornado", specifier = ">=6.6" },

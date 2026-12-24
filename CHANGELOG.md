@@ -43,13 +43,27 @@ and this project follows semantic versioning principles for public interfaces.
 - General CI runs automatically for Dependabot-authored pull requests and
   remains manually dispatchable. Read-only security checks run independently
   on pushes, pull requests and a weekly schedule; Pages deployment is manual.
-- Redesigned the Streamlit interface and the synthetic Pages demo around one
-  token system that separates stored message text, analyst input, and
-  machine-derived values typographically. Fonts are local; nothing is fetched.
-  Quoted history in message bodies is set apart, a typed evidence quote is
-  underlined in its source while drafting, and charts follow the selected
-  theme. The Evidence page's inline export form now hands its filters to the
-  Export page, which previews the selection first. Several web labels moved to
+- New visual identity for the web app, the Pages demo, the HTML and PDF exports
+  and the README, with a new logo. Marker yellow stands only for quoted words
+  that were found in the stored message. Colors, fonts and logo come from one
+  module; nothing is fetched.
+- The web app follows the light or dark setting of the operating system until
+  the theme is switched. It started in the dark theme before.
+- Inspect shows Capture finding above the message, and candidate previews start
+  with the message text instead of its header. The Sources & tools menu closes
+  after a page was chosen.
+- A quote is marked in its source only where the literal check finds it, also
+  across line breaks. Earlier the marking ignored upper and lower case.
+- Evidence report, dossier, archive report and thread export share one layout.
+  The evidence report lists findings one below the other instead of in a
+  ten-column table, and both evidence documents mark each found quote inside
+  the source message. Relevance is written as "4 of 5" instead of stars.
+- Streamlit 1.68 is the minimum version, because the stylesheet matches its
+  component structure.
+- CLI colors are readable on light and dark terminals; categories and entity
+  types are no longer colored.
+- The Evidence page's inline export form now hands its filters to the Export
+  page, which previews the selection first. Several web labels moved to
   sentence case.
 
 - Reorganised internal modules into explicit platform, model, archive,
@@ -82,6 +96,8 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- Charts no longer fail with "partially initialized module 'pandas'" when
+  several browser sessions open the first one at the same moment.
 - Data that could be lost or changed: `--resume` skipped messages that were
   parsed but not stored; `--reingest-bodies --force`, `--reingest-metadata`,
   `--reprocess-degraded-attachments` and a mailbox sync could replace full

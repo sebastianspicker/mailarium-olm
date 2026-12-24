@@ -14,6 +14,7 @@ from .custody import compute_content_hash
 _WS_RE = re.compile(r"\s+")
 _WRAP = "\x00"  # stands for a line break directly after a hyphen inside a word
 _WRAP_RE = re.compile(r"(?<=[^\W_][-‐‑‒–])[ \t\xa0]*\r?\n[ \t\xa0]*(?=[^\W_])")
+_WRAP_OR_SPACE_RE = re.compile(rf"(?P<wrap>{_WRAP_RE.pattern})|\s+")
 _SOFT_WRAP_RE = re.compile(r"\xad(?=[ \t]*\r?\n)")
 _THREE_DIGITS_RE = re.compile(r"\d{3}(?!\d)")
 _DASH_CLASS = "[-‐‑‒–—−]"
@@ -191,15 +192,20 @@ def _is_whole_match(text: str, start: int, end: int) -> bool:
     )
 
 
-def _contains_quote(surface: str, quote: str) -> bool:
-    """Find the quote in a surface that went through the same normalization."""
+def _find_quote(surface: str, quote: str) -> tuple[int, int] | None:
+    """Find the quote as whole words in a surface that went through the same normalization."""
     pattern = _literal_pattern(quote)
     match = pattern.search(surface)
     while match is not None:
         if _is_whole_match(surface, match.start(), match.end()):
-            return True
+            return match.span()
         match = pattern.search(surface, match.start() + 1)
-    return False
+    return None
+
+
+def _contains_quote(surface: str, quote: str) -> bool:
+    """Tell whether the quote stands as whole words in a surface that went through the same normalization."""
+    return _find_quote(surface, quote) is not None
 
 
 def _stands_in_one_block(surface_text: str, quote: str, normalize: Callable[[str], str]) -> bool:
@@ -211,6 +217,60 @@ def _stands_in_one_block(surface_text: str, quote: str, normalize: Callable[[str
     if not (quote[:1].isdigit() or quote[-1:].isdigit()):
         return False
     return any(_contains_quote(normalize(block), quote) for block in _BLOCK_BREAK_RE.split(surface_text) if block)
+
+
+def _literal_text_sources(text: str) -> list[tuple[int, int]] | None:
+    """Return the range of ``text`` behind each character of ``_literal_text(text)``.
+
+    The steps repeat that function one character at a time. The result is compared with it, so a text that cannot be
+    followed exactly yields ``None`` instead of a shifted position.
+    """
+    characters: list[str] = []
+    sources: list[tuple[int, int]] = []
+    start = 0
+    while start < len(text):
+        end = start + 1
+        while end < len(text) and unicodedata.combining(text[end]):
+            end += 1
+        composed = unicodedata.normalize("NFC", text[start:end]).replace(_WRAP, "")
+        shown = "-" if _SOFT_WRAP_RE.match(text, start) else composed.translate(_TYPOGRAPHY)
+        characters.extend(shown)
+        sources.extend([(start, end)] * len(shown))
+        start = end
+
+    unified = "".join(characters)
+    result: list[str] = []
+    ranges: list[tuple[int, int]] = []
+    position = 0
+    for space in _WRAP_OR_SPACE_RE.finditer(unified):
+        result.append(unified[position : space.start()])
+        ranges.extend(sources[position : space.start()])
+        position = space.end()
+        if space["wrap"] is not None or (space.start() > 0 and position < len(unified)):
+            result.append(_WRAP if space["wrap"] is not None else " ")
+            ranges.append((sources[space.start()][0], sources[position - 1][1]))
+    result.append(unified[position:])
+    ranges.extend(sources[position:])
+    return ranges if "".join(result) == _literal_text(text) else None
+
+
+def quote_span(text: str, quote: str) -> tuple[int, int] | None:
+    """Return where the literal check finds a quote in the stored text, so that it can be marked there."""
+    literal_quote = _literal_text(quote)
+    if not literal_quote:
+        return None
+    if (found := _find_quote(_literal_text(text), literal_quote)) is not None:
+        ranges = _literal_text_sources(text)
+        return (ranges[found[0]][0], ranges[found[1] - 1][1]) if ranges else None
+    if not (literal_quote[:1].isdigit() or literal_quote[-1:].isdigit()):
+        return None
+    edges = [0, *(edge for gap in _BLOCK_BREAK_RE.finditer(text) for edge in gap.span()), len(text)]
+    for start, end in zip(edges[::2], edges[1::2], strict=True):
+        block = text[start:end]
+        if (found := _find_quote(_literal_text(block), literal_quote)) is not None:
+            ranges = _literal_text_sources(block)
+            return (start + ranges[found[0]][0], start + ranges[found[1] - 1][1]) if ranges else None
+    return None
 
 
 def _match_state_against_surface(quote: str, surface_text: str) -> str:

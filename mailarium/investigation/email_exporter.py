@@ -1,24 +1,17 @@
 """Export email conversations as styled HTML or PDF.
 
-Renders threads and single emails using a Jinja2 template that mimics
-a mail client's print view - with headers, body, and attachment listings.
+Renders threads and single emails with headers, body, and attachment listings.
 PDF output requires the optional ``weasyprint`` package.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from jinja2 import Environment, FileSystemLoader
-
-from .formatting import resolve_body_for_render, write_html_or_pdf
+from .formatting import resolve_body_for_render, template_environment, write_html_or_pdf
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
-
-
-_TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
 class EmailExporter:
@@ -27,10 +20,7 @@ class EmailExporter:
     def __init__(self, email_db: ArchiveDatabase) -> None:
         """Bind the archive database used to retrieve emails for export."""
         self._db = email_db
-        self._env = Environment(
-            loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-            autoescape=True,
-        )
+        self._env = template_environment()
 
     # ── Public API ────────────────────────────────────────────
 

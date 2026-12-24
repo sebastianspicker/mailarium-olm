@@ -97,12 +97,12 @@ def run_query(retriever: SearchEngine, query: str, *, as_json: bool, filters: di
 
     console = make_console()
     if not results:
-        console.print("[yellow]No matching emails found.[/]")
+        console.print("[warn]No matching emails found.[/]")
         console.print("[dim]Try refining query terms, sender filter, or date window.[/]")
     else:
         render_rich(console, query, results)
     if incomplete:
-        console.print("[yellow]The filters matched more messages than one search can check, so results may be missing.[/]")
+        console.print("[warn]The filters matched more messages than one search can check, so results may be missing.[/]")
     return 0
 
 
@@ -120,15 +120,15 @@ def render_rich(console, query: str, results) -> None:
 
     scores = [float(r.score) for r in results if _has_measured_score(r)]
     spread = (
-        f"Best: [green]{max(scores):.0%}[/]  Avg: {sum(scores) / len(scores):.0%}  Lowest: {min(scores):.0%}"
+        f"Best: [ok]{max(scores):.0%}[/]  Avg: {sum(scores) / len(scores):.0%}  Lowest: {min(scores):.0%}"
         if scores
         else "Keyword matches only"
     )
     console.print(
         Panel(
-            f'[bold]{len(results)}[/] results for [cyan]"{rich_text(query)}"[/]  |  {spread}',
+            f'[bold]{len(results)}[/] results for [accent]"{rich_text(query)}"[/]  |  {spread}',
             title="[bold]Search Results[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )
 
@@ -150,9 +150,9 @@ def _has_measured_score(result: Any) -> bool:
 def _score_label(result: Any) -> tuple[str, str]:
     """Return the shown score and its style."""
     if not _has_measured_score(result):
-        return "keyword", "cyan"
+        return "keyword", "accent"
     score = float(result.score)
-    return f"{score:.0%}", "green" if score >= 0.75 else ("yellow" if score >= 0.45 else "red")
+    return f"{score:.0%}", "ok" if score >= 0.75 else ("warn" if score >= 0.45 else "danger")
 
 
 def _configure_results_table(table: Any) -> None:
@@ -196,7 +196,7 @@ def _render_rich_detail_panels(console: Any, results: list[Any], panel_cls: Any)
         body = sanitize_untrusted_text(str(result.text or ""))
         preview = rich_text(body[:800] + "..." if len(body) > 800 else body)
         # Panel would turn ``:name:`` in a plain title string into an emoji, so both are built here.
-        title = f"[bold {score_style}]Result {i}[/]  [{score_style}]{score}[/{score_style}]{type_label}"
+        title = f"[{score_style}]Result {i}[/]  [{score_style}]{score}[/{score_style}]{type_label}"
         subtitle = f"{subject}  |  {sender}  |  {date_val}  |  [dim]{uid_short}[/]"
         console.print(
             panel_cls(

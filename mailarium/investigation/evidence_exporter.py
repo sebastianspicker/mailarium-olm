@@ -13,18 +13,15 @@ from datetime import UTC
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from jinja2 import Environment, FileSystemLoader
-
 from mailarium.platform.repo_paths import validate_new_output_path
 from mailarium.platform.sanitization import csv_safe_cell
 
-from .formatting import render_html_or_pdf, resolve_body_for_render, visible_controls, write_new_file
+from .formatting import render_html_or_pdf, resolve_body_for_render, template_environment, write_new_file
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
 
-_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 _SURFACE_LABELS = {
     "forensic_body_text": "original message text",
     "body_text": "cleaned message text",
@@ -36,7 +33,7 @@ _SURFACE_LABELS = {
 
 
 def quote_match(db: ArchiveDatabase, item: dict[str, Any]) -> dict[str, Any]:
-    """Check one stored quote and return a sentence on where it was found, with the label and text of that place."""
+    """Check one stored quote and say in one sentence where it was found, with the label and text of that place."""
     match = db.evidence.quote_verification_state(
         email_uid=str(item.get("email_uid") or ""),
         quote=str(item.get("key_quote") or ""),
@@ -55,7 +52,7 @@ def quote_match(db: ArchiveDatabase, item: dict[str, Any]) -> dict[str, Any]:
     if outdated:
         note += " The stored status comes from an earlier check; run the evidence verification again to update it."
     text = match["matched_text"] if match["matched_surface"] != "subject" else ""
-    return {"note": note, "label": label, "text": text, "outdated": outdated}
+    return {"note": note, "label": label, "text": text, "outdated": outdated, "literal": literal}
 
 
 def source_texts(email: dict[str, Any], matches: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -84,11 +81,7 @@ class EvidenceExporter:
     def __init__(self, email_db: ArchiveDatabase) -> None:
         """Bind the database supplying evidence records and source metadata."""
         self._db = email_db
-        self._env = Environment(
-            loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-            autoescape=True,
-        )
-        self._env.filters["visible"] = visible_controls
+        self._env = template_environment()
 
     # ── Public API ────────────────────────────────────────────
 
@@ -115,6 +108,7 @@ class EvidenceExporter:
             full = batch.get(item.get("email_uid", ""))
             if full:
                 match = quote_match(self._db, item)
+                item["quote_found"] = match["literal"]
                 appendix_emails.append(
                     {
                         "evidence_id": item["id"],
@@ -122,6 +116,7 @@ class EvidenceExporter:
                         "key_quote": item.get("key_quote", ""),
                         "category": item.get("category", ""),
                         "match_note": match["note"],
+                        "quote_found": match["literal"],
                         "outdated": match["outdated"],
                         "source_texts": source_texts(full, [match]),
                     }

@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
-from .styles import BRAND_MARK_SVG
+from mailarium.platform.design import wordmark_svg
+
+from .styles import current_theme
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -18,35 +20,35 @@ def _navigate() -> None:
     st.session_state["web_route"] = st.session_state["web_navigation"]
 
 
-def render_header() -> tuple[Any, str | None, str | None]:
-    """Render the masthead and explicit runtime settings before opening resources."""
+def render_header() -> tuple[Any, Any, str | None, str | None]:
+    """Render the header with slots for steps and status, and the runtime settings that open resources."""
     with st.container(key="shell-header"):
-        brand, status, utilities = st.columns([5, 3, 1.5], vertical_alignment="center")
-        with brand:
-            st.markdown(
-                f"<div class='brand'>{BRAND_MARK_SVG}"
-                "<span class='brand-name'>Mailarium</span><span class='brand-context'>Local archive</span></div>",
-                unsafe_allow_html=True,
-            )
+        brand, steps, status, utilities = st.columns([2.2, 4.6, 2.8, 1.8], vertical_alignment="center")
+        brand.markdown(f"<div class='brand'>{wordmark_svg()}</div>", unsafe_allow_html=True)
+        steps_slot = steps.empty()
         with status:
             status_slot = st.empty()
-        with utilities, st.popover("Sources & tools", use_container_width=True):
+        # A new key closes the menu after a page was chosen; Streamlit would otherwise leave it open over that page.
+        menu = st.session_state.setdefault("web_tools_menu", 0)
+        with utilities, st.popover("Sources & tools", use_container_width=True, key=f"tools-menu-{menu}"):
             st.caption("Derived views of this archive. Remote mailbox access stays separately gated.")
             for page in ("Overview", "People", "Connections", "Mailbox"):
                 if st.button(page, key=f"web-tool-{page}", use_container_width=True):
                     st.session_state["web_route"] = page
+                    st.session_state["web_tools_menu"] = menu + 1
                     st.rerun()
+            dark = current_theme() == "dark"
+            label = "Use light theme" if dark else "Use dark theme"
+            if st.button(label, key="web-theme-toggle", use_container_width=True):
+                st.session_state["web_theme"] = "light" if dark else "dark"
+                st.session_state["web_tools_menu"] = menu + 1
+                st.rerun()
             st.divider()
-            st.markdown("<span class='register'>Runtime paths</span>", unsafe_allow_html=True)
+            st.markdown("<span class='label'>Runtime paths</span>", unsafe_allow_html=True)
             vector_path = st.text_input("Vector Index Path", key="web_vector_path", placeholder="Configured default")
             sqlite_path = st.text_input("SQLite Path", key="web_sqlite_path", placeholder="Configured default")
             st.caption("Overrides must stay inside configured runtime roots. Leave blank to use configured defaults.")
-            current = st.session_state.get("web_theme", "night")
-            label = "Use light theme" if current == "night" else "Use dark theme"
-            if st.button(label, key="web-theme-toggle", use_container_width=True):
-                st.session_state["web_theme"] = "day" if current == "night" else "night"
-                st.rerun()
-    return status_slot, vector_path or None, sqlite_path or None
+    return steps_slot, status_slot, vector_path or None, sqlite_path or None
 
 
 def render_archive_status(status_slot: Any, database: ArchiveDatabase | None) -> None:
@@ -60,11 +62,11 @@ def render_archive_status(status_slot: Any, database: ArchiveDatabase | None) ->
     status_slot.markdown(markup, unsafe_allow_html=True)
 
 
-def render_navigation() -> str:
+def render_navigation(steps_slot: Any) -> str:
     """Keep native keyboard-operable task navigation in sync with workflow handoffs."""
     route = st.session_state.setdefault("web_route", "Search")
     st.session_state["web_navigation"] = route if route in STEPS else None
-    with st.container(key="shell-navigation"):
+    with steps_slot.container(key="shell-navigation"):
         st.radio(
             "Investigation step",
             STEPS,
@@ -81,7 +83,7 @@ def bind_archive_session(runtime: Any) -> None:
     pair = (str(runtime.vector_index_path), str(runtime.sqlite_path))
     previous = st.session_state.get("web_archive_pair")
     if previous is not None and previous != pair:
-        keep = {"web_theme", "web_vector_path", "web_sqlite_path"}
+        keep = {"web_theme", "web_tools_menu", "web_vector_path", "web_sqlite_path"}
         for key in list(st.session_state):
             if not isinstance(key, str):
                 continue
@@ -108,7 +110,7 @@ def render_footer(database: ArchiveDatabase | None) -> None:
     count = database.evidence.evidence_stats()["total"] if database is not None else 0
     with st.container(key="shell-footer"):
         st.markdown(
-            f"<div class='shell-footer'><span>Evidence · {count:,} saved</span>"
-            "<small>Local archive. No mailbox content is sent to a hosted service.</small></div>",
+            f"<div class='shell-footer'><span>{count:,} saved {'finding' if count == 1 else 'findings'}</span>"
+            "<span>Local archive. No mailbox content is sent to a hosted service.</span></div>",
             unsafe_allow_html=True,
         )

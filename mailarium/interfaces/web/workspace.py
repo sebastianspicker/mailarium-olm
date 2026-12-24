@@ -11,6 +11,9 @@ from typing import Any
 
 import streamlit as st
 
+from mailarium.archive.repositories.evidence_queries import quote_span
+from mailarium.model.message_formatting import strip_metadata_header
+
 from .presentation import build_csv_export, build_export_payload, single_line_markup
 
 logger = logging.getLogger(__name__)
@@ -76,7 +79,7 @@ def _render_result_index(
         subject = str(metadata.get("subject") or "(no subject)")
         sender = str(metadata.get("sender_name") or metadata.get("sender_email") or "Unknown sender")
         date = str(metadata.get("date") or "")[:10]
-        preview = _compact_text(result.text, 82)
+        preview = _compact_text(strip_metadata_header(result.text or ""), 120)
         attachment_count = str(metadata.get("attachment_count") or "0")
         badges = ""
         if attachment_count not in {"", "0", "None"}:
@@ -111,10 +114,9 @@ def _render_result_index(
 
 
 def _render_document(result: Any, retriever: Any) -> None:
-    """Render the selected result as a readable source document."""
+    """Render the selected result as a sheet, with its actions above so a long message cannot hide them."""
     document_html, conversation_id = _document_markup(result)
     st.markdown("<span class='mailarium-document-marker' id='stored-message'></span>", unsafe_allow_html=True)
-    st.markdown(document_html, unsafe_allow_html=True)
     uid = str(result.metadata.get("uid") or "").strip()
     actions = st.container(horizontal=True, gap="small")
     if actions.button(
@@ -131,6 +133,7 @@ def _render_document(result: Any, retriever: Any) -> None:
         if actions.button("View full thread", key=f"workspace-thread-{result.chunk_id}"):
             st.session_state["web_thread_id"] = conversation_id
             st.rerun()
+    st.markdown(document_html, unsafe_allow_html=True)
 
 
 def _document_markup(result: Any, *, highlight: str = "") -> tuple[str, str]:
@@ -141,7 +144,7 @@ def _document_markup(result: Any, *, highlight: str = "") -> tuple[str, str]:
     attachment_html = _document_attachment_markup(metadata)
     document_html = (
         "<article class='archive-document'>"
-        "<header><span class='workspace-label'>Stored message</span>"
+        "<header><span class='label'>Stored message</span>"
         f"<h2>{html_escape(_metadata_text(metadata, 'subject', '(no subject)'))}</h2>"
         "</header>"
         f"{metadata_html}"
@@ -156,7 +159,7 @@ def _document_metadata_markup(metadata: dict[str, Any]) -> tuple[str, str]:
     """Build escaped message metadata and retain the canonical thread identifier."""
     sender = _document_sender_markup(metadata)
     recipients = html_escape(_metadata_text(metadata, "to", "Not recorded"))
-    date = html_escape(_metadata_text(metadata, "date", "Unknown date").replace("T", " · ").replace("Z", " UTC"))
+    date = html_escape(_metadata_text(metadata, "date", "Unknown date").replace("T", " ").replace("Z", " UTC"))
     source = html_escape(_metadata_text(metadata, "folder", "Archive"))
     conversation_id = _metadata_text(metadata, "conversation_id", "").strip()
     thread_text = "Canonical thread ID recorded" if conversation_id else "No canonical thread ID recorded"
@@ -199,7 +202,7 @@ def _document_attachment_markup(metadata: dict[str, Any]) -> str:
     noun = "attachment" if len(attachments) == 1 else "attachments"
     more = f"<li class='document-attachment'><span>and {len(attachments) - 4} more</span></li>" if len(attachments) > 4 else ""
     return (
-        f"<div class='document-attachments'><span class='register'>{len(attachments)} {noun}</span>"
+        f"<div class='document-attachments'><span class='label'>{len(attachments)} {noun}</span>"
         f"<ul>{attachment_html}{more}</ul></div>"
     )
 
@@ -213,7 +216,6 @@ def _render_source_inspector(
     """Render visible provenance and safe export controls for the selected source."""
     metadata = result.metadata
     with st.expander("Source details", expanded=False):
-        st.markdown("<span class='mailarium-inspector-marker' aria-hidden='true'></span>", unsafe_allow_html=True)
         fields = {
             "Message UID": metadata.get("uid") or "Not recorded",
             "Chunk ID": result.chunk_id,
@@ -224,7 +226,7 @@ def _render_source_inspector(
         }
         st.markdown(
             single_line_markup(
-                "<dl class='provenance-list'>"
+                "<dl class='value-list'>"
                 + "".join(
                     f"<div><dt>{html_escape(label)}</dt><dd>{html_escape(str(value))}</dd></div>"
                     for label, value in fields.items()
@@ -280,42 +282,40 @@ _EMPTY_BODY_HTML = "<div class='document-body'><span class='is-empty'>No body te
 def _document_body_html(value: str, *, highlight: str = "") -> str:
     """Escape the stored text, keep its line breaks, and set quoted history apart from authored text.
 
-    Quoted lines keep their literal ``>`` markers so copied text still equals the stored text. A
-    highlight of at least three characters is underlined once per line where it occurs literally.
+    Quoted lines keep their literal ``>`` markers so copied text still equals the stored text. A highlight of at least
+    three characters is marked where the literal quote check finds it, also across line breaks.
     """
-    lines = str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    needle = highlight.strip()
-    mark = re.compile(re.escape(needle), re.IGNORECASE) if len(needle) >= 3 else None
-    if not any(line.strip() for line in lines):
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
         return ""
+    needle = highlight.strip()
+    marked = (quote_span(text, needle) if len(needle) >= 3 else None) or (0, 0)
     parts: list[str] = []
     quoted: list[str] = []
 
-    def render(line: str) -> str:
-        found = mark.search(line) if mark is not None else None
-        if found is None:
+    def render(line: str, offset: int) -> str:
+        start, end = (min(max(position - offset, 0), len(line)) for position in marked)
+        if start == end:
             return html_escape(line)
-        return (
-            html_escape(line[: found.start()])
-            + f"<mark class='pencil-mark'>{html_escape(found.group(0))}</mark>"
-            + html_escape(line[found.end() :])
-        )
+        return f"{html_escape(line[:start])}<mark class='marked'>{html_escape(line[start:end])}</mark>{html_escape(line[end:])}"
 
     def flush_quoted() -> None:
         if quoted:
             parts.append(
-                "<span class='quoted-history'><span class='register' aria-hidden='true'>Quoted history</span>"
+                "<span class='quoted-history'><span class='label' aria-hidden='true'>Quoted history</span>"
                 + "<br/>".join(quoted)
                 + "</span>"
             )
             quoted.clear()
 
-    for line in lines:
+    offset = 0
+    for line in text.split("\n"):
         if line.lstrip().startswith(">"):
-            quoted.append(render(line))
-            continue
-        flush_quoted()
-        parts.append(render(line) + "<br/>")
+            quoted.append(render(line, offset))
+        else:
+            flush_quoted()
+            parts.append(render(line, offset) + "<br/>")
+        offset += len(line) + 1
     flush_quoted()
     return f"<div class='document-body'>{''.join(parts)}</div>"
 

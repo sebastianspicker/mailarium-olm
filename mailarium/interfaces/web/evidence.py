@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
-from .presentation import relevance_label, single_line_markup
+from .presentation import quote_markup, relevance_label, single_line_markup
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -56,7 +56,7 @@ def _render_evidence_overview(db: ArchiveDatabase) -> list[dict[str, Any]]:
         ("Match rate", rate, ""),
     )
     st.markdown(
-        "<dl class='ledger-figures'>"
+        "<dl class='facts'>"
         + "".join(f"<div><dt>{label}</dt><dd class='{css.strip()}'>{value}</dd></div>" for label, value, css in ledger_figures)
         + "</dl>",
         unsafe_allow_html=True,
@@ -166,19 +166,19 @@ def _evidence_entry_html(item: dict[str, Any]) -> str:
     register = (
         f"<span class='evidence-id'>F-{int(item['id']):04d}</span>"
         f"<span>{html_escape(str(item.get('date') or '')[:10])}</span>"
-        f"<span class='category-tag'>{html_escape(str(item.get('category') or 'uncategorized'))}</span>"
+        f"<span>{html_escape(str(item.get('category') or 'uncategorized'))}</span>"
         f"<span>{html_escape(relevance_label(item.get('relevance')))}</span>"
         f"<span class='{status_class}'>{status}</span>"
     )
     body = (
         f"<h3>{html_escape(str(item.get('subject') or '(no subject)'))}</h3>"
         f"<p class='evidence-entry-source'>{source_line}</p>"
-        f"<blockquote class='evidence-quote{'' if verified else ' is-unmatched'}'>{html_escape(quote)}</blockquote>"
-        + (f"<p><b>Why it matters</b> · {html_escape(summary)}</p>" if summary else "")
-        + (f"<p><b>Notes</b> · {html_escape(notes)}</p>" if notes else "")
+        f"<blockquote class='evidence-quote'>{quote_markup(quote, verified=verified)}</blockquote>"
+        + (f"<p><b>Why it matters:</b> {html_escape(summary)}</p>" if summary else "")
+        + (f"<p><b>Notes:</b> {html_escape(notes)}</p>" if notes else "")
         + "<p class='evidence-meta'>"
-        f"Message UID {html_escape(str(item.get('email_uid') or ''))}"
-        + (f" · To {html_escape(str(item.get('recipients')))}" if item.get("recipients") else "")
+        f"Message UID <span class='identifier'>{html_escape(str(item.get('email_uid') or ''))}</span>"
+        + (f", to {html_escape(str(item.get('recipients')))}" if item.get("recipients") else "")
         + "</p>"
     )
     return single_line_markup(

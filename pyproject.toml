@@ -41,7 +41,7 @@ dependencies = [
     "textstat>=0.7.0",
     "python-dotenv>=1.2.2",
     "rich>=13.0.0",
-    "streamlit>=1.54.0",
+    "streamlit>=1.68.0",  # The stylesheet matches the component structure of this version
     # Security: minimum versions for transitive deps with known CVEs
     "PyJWT>=2.15.0",  # Security floor (required by mcp)
     "tornado>=6.6",  # Security floor (required by streamlit)

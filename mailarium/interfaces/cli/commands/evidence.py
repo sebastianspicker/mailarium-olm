@@ -91,7 +91,7 @@ def run_evidence_list(
         return
     if not items:
         console = make_console()
-        console.print("[yellow]No evidence items found.[/]")
+        console.print("[warn]No evidence items found.[/]")
         console.print("[dim]Use the evidence_add MCP tool from your MCP client to start collecting evidence.[/]")
         return
 
@@ -104,11 +104,9 @@ def run_evidence_list(
     unverified_count = stats["unverified"]
     console.print(
         Panel(
-            f"  [bold]{total}[/] total items  |  "
-            f"[green bold]{verified_count}[/] verified  |  "
-            f"[yellow]{unverified_count}[/] unverified",
+            f"  [bold]{total}[/] total items  |  [ok]{verified_count}[/] verified  |  [warn]{unverified_count}[/] unverified",
             title="[bold]Evidence Collection[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )
 
@@ -122,36 +120,24 @@ def run_evidence_list(
     table.add_column("Subject", width=25)
     table.add_column("Quote Preview", min_width=30)
 
-    category_styles = {
-        "fact": "blue",
-        "decision": "bold cyan",
-        "action_item": "bold green",
-        "commitment": "green",
-        "contradiction": "yellow",
-        "risk": "bold red",
-        "requirement": "magenta",
-        "general": "dim",
-    }
-
     for item in items:
-        table.add_row(*_rich_evidence_row(item, category_styles))
+        table.add_row(*_rich_evidence_row(item))
     console.print(table)
     console.print(f"Showing {offset + 1}–{offset + len(items)} of {total}. Use --limit and --offset for the others.")
 
 
-def _rich_evidence_row(item: dict, category_styles: dict[str, str]) -> tuple[str, ...]:
+def _rich_evidence_row(item: dict) -> tuple[str, ...]:
     """Render evidence row in the stable presentation expected by evidence CLI rendering."""
     relevance = item.get("relevance", 0)
     category = item.get("category", "")
-    style = category_styles.get(category, "")
     quote = str(item.get("key_quote", ""))
     preview = quote[:80] + ("..." if len(quote) > 80 else "")
     return (
         str(item["id"]),
         rich_text(str(item.get("date", ""))[:10]),
-        "[green bold]VERIFIED[/]" if item.get("verified") else "[dim]PENDING[/]",
-        "[yellow]" + "\u2605" * relevance + "\u2606" * (5 - relevance) + "[/]",
-        f"[{style}]{rich_text(category)}[/{style}]" if style else rich_text(category),
+        "[ok]VERIFIED[/]" if item.get("verified") else "[dim]PENDING[/]",
+        "\u2605" * relevance + "\u2606" * (5 - relevance),
+        rich_text(category),
         rich_text(item.get("sender_name") or item.get("sender_email", "?")),
         rich_text(str(item.get("subject", ""))[:25]),
         f'[dim italic]"{rich_text(preview)}"[/]',
@@ -204,7 +190,7 @@ def _render_evidence_stats(stats: dict) -> None:
     from rich.panel import Panel
 
     console = make_console()
-    console.print(Panel(_evidence_stats_summary(stats), title="[bold]Evidence Statistics[/]", border_style="blue"))
+    console.print(Panel(_evidence_stats_summary(stats), title="[bold]Evidence Statistics[/]", border_style="accent"))
     _render_relevance_stats(console, stats.get("by_relevance", {}))
     _render_category_stats(console, stats.get("by_category", []))
 
@@ -215,11 +201,7 @@ def _evidence_stats_summary(stats: dict) -> str:
     verified = stats.get("verified", 0)
     unverified = stats.get("unverified", 0)
     verified_pct = f"{verified / total:.0%}" if total > 0 else "N/A"
-    return (
-        f"  [bold]{total}[/] total items  |  "
-        f"[green bold]{verified}[/] verified ({verified_pct})  |  "
-        f"[yellow]{unverified}[/] unverified"
-    )
+    return f"  [bold]{total}[/] total items  |  [ok]{verified}[/] verified ({verified_pct})  |  [warn]{unverified}[/] unverified"
 
 
 def _render_relevance_stats(console, relevance_counts) -> None:
@@ -231,13 +213,13 @@ def _render_relevance_stats(console, relevance_counts) -> None:
 
     rel_table = Table(title="[bold]By Relevance Level[/]", border_style="dim")
     rel_table.add_column("Level", width=20, justify="center")
-    rel_table.add_column("Count", justify="right", style="cyan bold")
+    rel_table.add_column("Count", justify="right", style="bold")
     labels = {
-        5: "[green bold]\u2605\u2605\u2605\u2605\u2605[/] Direct proof",
-        4: "[green]\u2605\u2605\u2605\u2605\u2606[/] Strong evidence",
-        3: "[yellow]\u2605\u2605\u2605\u2606\u2606[/] Supporting",
-        2: "[yellow dim]\u2605\u2605\u2606\u2606\u2606[/] Background",
-        1: "[dim]\u2605\u2606\u2606\u2606\u2606[/] Tangential",
+        5: "\u2605\u2605\u2605\u2605\u2605 Direct proof",
+        4: "\u2605\u2605\u2605\u2605\u2606 Strong evidence",
+        3: "\u2605\u2605\u2605\u2606\u2606 Supporting",
+        2: "\u2605\u2605\u2606\u2606\u2606 Background",
+        1: "\u2605\u2606\u2606\u2606\u2606 Tangential",
     }
     normalized_relevance_counts = _normalize_relevance_counts(relevance_counts)
     for level in (5, 4, 3, 2, 1):
@@ -256,13 +238,13 @@ def _render_category_stats(console, categories) -> None:
 
     cat_table = Table(title="[bold]By Category[/]", border_style="dim")
     cat_table.add_column("Category", min_width=20)
-    cat_table.add_column("Count", justify="right", style="cyan bold")
+    cat_table.add_column("Count", justify="right", style="bold")
     cat_table.add_column("", width=25)
     cat_pairs = _category_pairs(categories)
     max_cat_count = max((count for _, count in cat_pairs), default=1)
     for category_name, category_count in cat_pairs:
         bar_len = int((category_count / max_cat_count) * 20) if max_cat_count else 0
-        cat_table.add_row(rich_text(category_name), str(category_count), "[cyan]" + "\u2588" * bar_len + "[/]")
+        cat_table.add_row(rich_text(category_name), str(category_count), "[accent]" + "\u2588" * bar_len + "[/]")
     console.print(cat_table)
 
 
@@ -316,14 +298,14 @@ def _evidence_verification_status(result: dict) -> tuple[str, str]:
     if not result["total"]:
         return "NOTHING TO CHECK", "dim"
     passed = result["verified"] == result["total"] and not result["hash_mismatches"]
-    return ("PASSED", "green") if passed else ("ISSUES FOUND", "yellow")
+    return ("PASSED", "ok") if passed else ("ISSUES FOUND", "warn")
 
 
 def _evidence_verification_summary(result: dict) -> str:
     """Return every count of the check and the evidence whose stored status changed."""
-    parts = [f"  [bold]{result['total']}[/] quotes checked", f"[green bold]{result['verified']}[/] verified"]
+    parts = [f"  [bold]{result['total']}[/] quotes checked", f"[ok]{result['verified']}[/] verified"]
     for key, label in (("near_exact", "similar only"), ("failed", "failed"), ("orphaned", "without source text")):
-        parts.append(f"[{'red bold' if result[key] else 'dim'}]{result[key]}[/] {label}")
+        parts.append(f"[{'danger' if result[key] else 'dim'}]{result[key]}[/] {label}")
     summary = "  |  ".join(parts)
     for new, label in ((1, "Now verified"), (0, "No longer verified")):
         ids = ", ".join(str(change["evidence_id"]) for change in result["changed"] if change["new"] == new)
@@ -331,7 +313,7 @@ def _evidence_verification_summary(result: dict) -> str:
             summary += f"\n  {label}: {ids}"
     if result["hash_mismatches"]:
         ids = ", ".join(str(evidence_id) for evidence_id in result["hash_mismatches"])
-        summary += f"\n  [red bold]Changed outside the evidence commands (content hash differs):[/] {ids}"
+        summary += f"\n  [danger]Changed outside the evidence commands (content hash differs):[/] {ids}"
     if result["hash_missing"]:
         summary += f"\n  Stored without a content hash: {len(result['hash_missing'])}"
     return summary
@@ -344,7 +326,7 @@ def _render_evidence_verification_failures(console, failures) -> None:
 
     from rich.table import Table
 
-    table = Table(title="[bold red]Quotes Not Verified[/]", border_style="red", show_lines=True)
+    table = Table(title="[danger]Quotes Not Verified[/]", border_style="danger", show_lines=True)
     table.add_column("Evidence ID", width=12, justify="right")
     table.add_column("Email UID", width=14, style="dim")
     table.add_column("Reason", width=24)
@@ -405,7 +387,7 @@ def run_custody_chain(db: ArchiveDatabase) -> None:
     total = db.custody.custody_event_count()
     shown = f", the newest {len(events)} are shown" if total > len(events) else ""
     if not events:
-        make_console().print("[yellow]No custody events recorded.[/]")
+        make_console().print("[warn]No custody events recorded.[/]")
         return
 
     from rich.panel import Panel
@@ -419,19 +401,19 @@ def run_custody_chain(db: ArchiveDatabase) -> None:
             f"  checked or exported. It is an ordinary database table and is\n"
             f"  not protected against later changes.[/]",
             title="[bold]Chain-of-Custody Audit Trail[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )
 
     action_styles = {
-        "evidence_add": "green",
-        "evidence_update": "yellow",
-        "evidence_remove": "red",
-        "verify": "cyan",
-        "export": "cyan",
-        "dossier_generate": "magenta",
-        "ingest_start": "blue",
-        "ingest_failed": "red",
+        "evidence_add": "ok",
+        "evidence_update": "warn",
+        "evidence_remove": "danger",
+        "verify": "accent",
+        "export": "accent",
+        "dossier_generate": "accent",
+        "ingest_start": "accent",
+        "ingest_failed": "danger",
     }
 
     table = Table(border_style="dim", show_lines=True)
@@ -486,8 +468,8 @@ def _render_provenance(result: dict, email_uid: str) -> None:
     console = make_console()
     email = result.get("email", {})
     custody = result.get("custody_events", [])
-    console.print(Panel(_provenance_email_details(email, email_uid), title="[bold]Email Provenance[/]", border_style="blue"))
-    console.print(Panel(_provenance_source_details(result), title="[bold]Source Tracing[/]", border_style="cyan"))
+    console.print(Panel(_provenance_email_details(email, email_uid), title="[bold]Email Provenance[/]", border_style="accent"))
+    console.print(Panel(_provenance_source_details(result), title="[bold]Source Tracing[/]", border_style="accent"))
     _render_provenance_custody(console, custody)
 
 
@@ -511,7 +493,7 @@ def _provenance_source_details(result: dict) -> str:
             f"  [bold]Ingested At:[/] {rich_text(run.get('completed_at') or run.get('started_at') or 'N/A')}",
         ]
     else:
-        lines = [f"  [yellow]{rich_text(result.get('ingestion_run_note', ''))}[/]"]
+        lines = [f"  [warn]{rich_text(result.get('ingestion_run_note', ''))}[/]"]
     for source in result.get("mailbox_sources", []):
         mailbox = source.get("mailbox_address") or source.get("account_id")
         folder = source.get("folder_name") or source.get("folder_id")

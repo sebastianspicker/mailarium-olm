@@ -5,13 +5,10 @@ from __future__ import annotations
 import hashlib
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from jinja2 import Environment, FileSystemLoader
-
 from .evidence_exporter import quote_match, source_texts, write_logged_file
-from .formatting import format_date, format_file_size, render_html_or_pdf, visible_controls
+from .formatting import format_date, format_file_size, render_html_or_pdf, template_environment
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -19,7 +16,6 @@ if TYPE_CHECKING:
     from .network_analysis import CommunicationNetwork
 
 
-_TEMPLATE_DIR = Path(__file__).parent / "templates"
 _MAX_RELATIONSHIPS = 10
 
 GENERAL_CATEGORY_GLOSSARY: dict[str, str] = {
@@ -49,11 +45,7 @@ class DossierGenerator:
         """Bind archive and retrieval services used to assemble evidence dossiers."""
         self._db = email_db
         self._network = network
-        self._env = Environment(
-            loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-            autoescape=True,
-        )
-        self._env.filters["visible"] = visible_controls
+        self._env = template_environment()
 
     def preview(
         self,
@@ -185,7 +177,6 @@ class DossierGenerator:
     def _enrich_evidence_item(item: dict[str, Any], index: int, topics: dict[str, str]) -> None:
         """Enrich evidence item in the normalized form consumed by dossier assembly."""
         verified = bool(item.get("verified"))
-        relevance = int(item.get("relevance") or 0)
         updated = item.get("updated_at") or ""
         created = item.get("created_at") or ""
         notes = item.get("notes") or ""
@@ -200,8 +191,6 @@ class DossierGenerator:
                 "notes": notes if notes != "None" else "",
                 "has_notes": bool(notes and notes != "None"),
                 "verified_text": "Verified" if verified else "Unverified",
-                "verified_class": "badge-verified" if verified else "badge-unverified",
-                "relevance_stars": "\u2605" * relevance + "\u2606" * (5 - relevance),
                 "updated_at_formatted": format_date(updated) if updated else "",
                 "has_updated": bool(updated and updated != created),
                 "recipients": item.get("recipients") or "",
@@ -257,9 +246,9 @@ class DossierGenerator:
         return mapping
 
     @staticmethod
-    def _email_quotes(items: list[dict[str, Any]]) -> dict[str, list[dict[str, str]]]:
+    def _email_quotes(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
         """Group cited quote snippets by source email UID."""
-        quotes: dict[str, list[dict[str, str]]] = defaultdict(list)
+        quotes: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in items:
             if (uid := item.get("email_uid")) and (quote := item.get("key_quote")):
                 quotes[uid].append(
@@ -267,13 +256,14 @@ class DossierGenerator:
                         "quote": str(quote),
                         "evidence_number": item.get("evidence_number", ""),
                         "category": item.get("category", ""),
+                        "quote_found": item["quote_match"]["literal"],
                     }
                 )
         return quotes
 
     @staticmethod
     def _enrich_source_emails(
-        emails: list[dict[str, Any]], full_by_uid: dict[str, dict[str, Any]], quotes: dict[str, list[dict[str, str]]]
+        emails: list[dict[str, Any]], full_by_uid: dict[str, dict[str, Any]], quotes: dict[str, list[dict[str, Any]]]
     ) -> None:
         """Enrich source emails in the normalized form consumed by dossier assembly."""
         for email in emails:
@@ -425,8 +415,7 @@ class DossierGenerator:
             "date_short": raw_date[:10] if raw_date else "",
             "sender_short": f"{sender[:27]}..." if len(sender) > 30 else sender,
             "summary_short": f"{summary[:80]}..." if len(summary) > 80 else summary,
-            "relevance": item.get("relevance", ""),
-            "relevance_stars": "\u2605" * relevance + "\u2606" * (5 - relevance),
+            "relevance": relevance,
         }
 
     def _build_scope_data(

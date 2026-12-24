@@ -1,1 +1,1 @@
-"""Cross-cutting filesystem, sanitization, and validation primitives."""
+"""Cross-cutting filesystem, sanitization, validation, and visual design primitives."""

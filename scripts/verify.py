@@ -31,6 +31,7 @@ def _run_static_checks() -> None:
     _run("Lint", [sys.executable, "-m", "ruff", "check", "."])
     _run("Format check", [sys.executable, "-m", "ruff", "format", "--check", "."])
     _run("Architecture dependencies", [sys.executable, "scripts/check_architecture.py"])
+    _run("Design assets", [sys.executable, "scripts/design_assets.py", "--check"])
     _run("Static demo", [sys.executable, "scripts/smoke/pages_demo.py"])
 
 

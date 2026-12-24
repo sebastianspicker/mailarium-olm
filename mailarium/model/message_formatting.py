@@ -76,7 +76,7 @@ def format_triage_results(results: list[Any], preview_chars: int = 200) -> list[
             "score": round(result.score, 3),
         }
         if preview_chars > 0:
-            body = _strip_metadata_header(result.text or "")
+            body = strip_metadata_header(result.text or "")
             entry["preview"] = body[:preview_chars] + "..." if len(body) > preview_chars else body
         compact.append(entry)
     return compact
@@ -98,7 +98,7 @@ _META_HEADER_PREFIXES = (
 )
 
 
-def _strip_metadata_header(text: str) -> str:
+def strip_metadata_header(text: str) -> str:
     header_end = 0
     saw_header = False
     for line in text.splitlines(keepends=True):

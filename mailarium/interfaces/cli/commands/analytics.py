@@ -56,7 +56,7 @@ def print_sender_lines(senders: list[dict[str, Any]]) -> None:
     console = make_console()
     table = Table(title="[bold]Top Senders[/]", border_style="dim", show_lines=False)
     table.add_column("#", style="dim", width=4, justify="right")
-    table.add_column("Count", width=6, justify="right", style="cyan bold")
+    table.add_column("Count", width=6, justify="right", style="bold")
     table.add_column("Name", min_width=20)
     table.add_column("Email", style="dim")
 
@@ -84,7 +84,7 @@ def run_top_contacts(db: ArchiveDatabase, email_address: str) -> None:
     console = make_console()
     table = Table(title=f"[bold]Top Contacts for {rich_text(email_address)}[/]", border_style="dim")
     table.add_column("#", style="dim", width=3, justify="right")
-    table.add_column("Emails", width=8, justify="right", style="cyan bold")
+    table.add_column("Emails", width=8, justify="right", style="bold")
     table.add_column("Contact", min_width=30)
 
     max_count = max(c["total"] for c in contacts) if contacts else 1
@@ -121,7 +121,7 @@ def run_volume(db: ArchiveDatabase, period: str) -> None:
         bar_len = int((row["count"] / max_count) * 40) if max_count else 0
         volume_bar = "\u2588" * bar_len
         count_str = f"{row['count']:>5}"
-        lines.append(f"  {row['period']}  {count_str}  [cyan]{volume_bar}[/]")
+        lines.append(f"  {row['period']}  {count_str}  [accent]{volume_bar}[/]")
 
     body = "\n".join(lines)
     console.print(
@@ -129,7 +129,7 @@ def run_volume(db: ArchiveDatabase, period: str) -> None:
             body,
             title=f"[bold]Email Volume by {period}[/]",
             subtitle=f"[dim]{total:,} total emails[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )
 
@@ -153,25 +153,15 @@ def run_entities(db: ArchiveDatabase, entity_type: str | None) -> None:
     console = make_console()
     table = Table(title=f"[bold]Top Entities ({rich_text(label)})[/]", border_style="dim")
     table.add_column("#", style="dim", width=3, justify="right")
-    table.add_column("Mentions", width=9, justify="right", style="cyan bold")
+    table.add_column("Mentions", width=9, justify="right", style="bold")
     table.add_column("Type", width=14)
     table.add_column("Entity", min_width=25)
 
-    type_styles = {
-        "organization": "bold magenta",
-        "person": "bold green",
-        "url": "blue underline",
-        "phone": "yellow",
-        "email": "cyan",
-        "event": "red",
-    }
     for i, ent in enumerate(entities, 1):
-        etype = rich_text(ent["entity_type"])
-        style = type_styles.get(etype, "")
         table.add_row(
             str(i),
             f"{ent['total_mentions']:,}",
-            f"[{style}]{etype}[/{style}]" if style else etype,
+            rich_text(ent["entity_type"]),
             rich_text(ent["entity_text"]),
         )
     console.print(table)
@@ -179,7 +169,6 @@ def run_entities(db: ArchiveDatabase, entity_type: str | None) -> None:
 
 _HEATMAP_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _HEATMAP_LEVELS = " ░▒▓█"
-_HEATMAP_LEVEL_COLORS = ("dim", "blue", "cyan", "yellow", "green bold")
 
 
 def _build_heatmap_model(data: list[dict]) -> tuple[dict[tuple[int, int], int], int]:
@@ -211,17 +200,16 @@ def _render_rich_heatmap(grid: dict[tuple[int, int], int], max_count: int) -> No
         row_str = f"  [dim]{hour:02d}[/]   "
         for day in range(7):
             level = _heatmap_level(grid.get((hour, day), 0), max_count)
-            color = _HEATMAP_LEVEL_COLORS[level]
-            row_str += f" [{color}]{_HEATMAP_LEVELS[level]}[/{color}]  "
+            row_str += f" [accent]{_HEATMAP_LEVELS[level]}[/]  "
         rows.append(row_str)
 
     body = "\n".join(rows)
-    legend = f"[dim]' '=none  [blue]░[/]=low  [cyan]▒[/]=mid  [yellow]▓[/]=high  [green bold]█[/]=peak (max={max_count})[/]"
+    legend = f"[dim]' '=none  ░=low  ▒=mid  ▓=high  █=peak (max={max_count})[/]"
     console.print(
         Panel(
             f"{body}\n\n  {legend}",
             title="[bold]Activity Heatmap (hour x day-of-week)[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )
 
@@ -265,20 +253,20 @@ def run_response_times(db: ArchiveDatabase) -> None:
     table = Table(title="[bold]Average Response Times (Recent Sample)[/]", border_style="dim")
     table.add_column("#", style="dim", width=3, justify="right")
     table.add_column("Avg Time", width=10, justify="right")
-    table.add_column("Replies", width=8, justify="right", style="cyan")
+    table.add_column("Replies", width=8, justify="right", style="accent")
     table.add_column("Replier", min_width=25)
 
     for i, row in enumerate(data, 1):
         hours = row["avg_response_hours"]
         if hours < 1:
             time_str = f"{hours * 60:.0f}m"
-            time_style = "green bold"
+            time_style = "ok"
         elif hours < 24:
             time_str = f"{hours:.1f}h"
-            time_style = "yellow"
+            time_style = "warn"
         else:
             time_str = f"{hours / 24:.1f}d"
-            time_style = "red"
+            time_style = "danger"
         table.add_row(
             str(i),
             f"[{time_style}]{time_str}[/{time_style}]",
@@ -306,11 +294,11 @@ def run_suggest(db: ArchiveDatabase) -> None:
     from rich.panel import Panel
 
     console = make_console()
-    lines = [f"  [cyan]\u2022[/] {rich_text(s)}" for s in suggestions]
+    lines = [f"  [accent]\u2022[/] {rich_text(s)}" for s in suggestions]
     console.print(
         Panel(
             "\n".join(lines),
             title="[bold]Query Suggestions[/]",
-            border_style="blue",
+            border_style="accent",
         )
     )

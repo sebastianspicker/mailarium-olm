@@ -33,7 +33,7 @@ def _table(rows: Sequence[Mapping[str, Any]], columns: dict[str, str], numeric: 
 
 def _figures(items: tuple[tuple[str, str], ...]) -> None:
     st.markdown(
-        "<dl class='ledger-figures'>"
+        "<dl class='facts'>"
         + "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>" for label, value in items)
         + "</dl>",
         unsafe_allow_html=True,

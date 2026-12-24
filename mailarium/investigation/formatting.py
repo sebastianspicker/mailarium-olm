@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from mailarium.archive.repositories.evidence_queries import quote_span
 from mailarium.model.html_text import looks_like_html
+from mailarium.platform.design import FONT, FONT_MONO, LIGHT, css_tokens, wordmark_svg
 from mailarium.platform.repo_paths import PathPolicyError, validate_new_output_path
+
+if TYPE_CHECKING:
+    from jinja2 import Environment
+
+_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
 
 
 def resolve_body_for_render(email_dict: Mapping[str, Any], render_mode: str = "retrieval") -> tuple[str, str]:
@@ -122,6 +129,31 @@ def visible_controls(text: str | None) -> str:
 
     joined = _INVISIBLE_JOINER_RE.sub(lambda match: escaped(match.group()), str(text or ""))
     return "".join(show(character) for character in joined)
+
+
+def split_passages(text: str, quotes: Iterable[str]) -> list[tuple[str, bool]]:
+    """Cut stored text into consecutive parts and flag those that a quote covers; joined, the parts equal the text."""
+    parts: list[tuple[str, bool]] = []
+    end = 0
+    for start, stop in sorted(span for quote in quotes if (span := quote_span(text, quote))):
+        if start > end:
+            parts.append((text[end:start], False))
+        if stop > end:
+            parts.append((text[max(start, end) : stop], True))
+            end = stop
+    parts.append((text[end:], False))
+    return [part for part in parts if part[0]]
+
+
+def template_environment() -> Environment:
+    """Return the escaping template environment shared by every HTML export."""
+    from jinja2 import Environment, FileSystemLoader
+
+    environment = Environment(loader=FileSystemLoader(str(_TEMPLATE_DIR)), autoescape=True)
+    environment.filters["visible"] = visible_controls
+    environment.filters["passages"] = split_passages
+    environment.globals.update(tokens=css_tokens("light"), font=FONT, mono=FONT_MONO, wordmark=wordmark_svg(ink=LIGHT["ink"]))
+    return environment
 
 
 # Regex to strip HTML tags (handles multi-line tags)

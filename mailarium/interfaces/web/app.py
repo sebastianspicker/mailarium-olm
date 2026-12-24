@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from mailarium.interfaces.runtime import ApplicationRuntime
+from mailarium.platform.design import icon_svg
 from mailarium.platform.repo_paths import validate_runtime_path
 
 from .analytics import render_dashboard_page, render_entity_page, render_network_page
@@ -12,7 +13,7 @@ from .evidence import render_evidence_page
 from .mailbox import render_mailbox_page
 from .search import render_missing_archive, render_search_page
 from .shell import bind_archive_session, render_archive_status, render_footer, render_header, render_navigation
-from .styles import PAGE_ICON_SVG, inject_styles
+from .styles import inject_styles
 
 SORT_OPTIONS = {
     "Relevance": "relevance",
@@ -72,13 +73,13 @@ def _resolve_runtime_paths(vector_index_path: str | None, sqlite_path: str | Non
 def main() -> None:
     """Main entry point for the Streamlit web application."""
     st.set_page_config(
-        page_title="Mailarium · Local archive",
-        page_icon=PAGE_ICON_SVG,
+        page_title="Mailarium",
+        page_icon=icon_svg(),
         layout="wide",
         initial_sidebar_state="auto",
     )
-    inject_styles(theme=st.session_state.setdefault("web_theme", "night"))
-    status_slot, vector_index_path, sqlite_path = render_header()
+    inject_styles()
+    steps_slot, status_slot, vector_index_path, sqlite_path = render_header()
     try:
         resolved_vector_index_path, resolved_sqlite_path = _resolve_runtime_paths(vector_index_path, sqlite_path)
         runtime = get_runtime(resolved_vector_index_path, resolved_sqlite_path)
@@ -88,7 +89,7 @@ def main() -> None:
         st.error(f"Runtime paths are invalid or unreadable: {exc}")
         return
 
-    page = render_navigation()
+    page = render_navigation(steps_slot)
     _render_page(page, runtime)
     render_footer(runtime.archive_database)
 

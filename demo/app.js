@@ -1,6 +1,6 @@
 "use strict";
 
-// Static, synthetic walk-through of the Mailarium reading desk. Everything stays
+// Static, synthetic walk-through of the Mailarium interface. Everything stays
 // in this tab: no requests, no storage beyond an optional theme preference.
 (() => {
   const data = window.MailariumDemoData;
@@ -20,7 +20,7 @@
   const byId = (id) => messages.find((message) => message.id === id);
   const pad = (value, size = 2) => String(value).padStart(size, "0");
   const isoDate = (value) => String(value).slice(0, 10);
-  const isoTime = (value) => `${isoDate(value)} · ${String(value).slice(11, 19)} UTC`;
+  const isoTime = (value) => `${isoDate(value)} ${String(value).slice(11, 19)} UTC`;
   const relevance = (value) => `${value} · ${RELEVANCE[value - 1]}`;
   const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 
@@ -42,9 +42,17 @@
   function sourceText(message) {
     return [...message.body, ...message.quoted].join(" ");
   }
+  // Like the application: case, punctuation and whole words must agree; white space and quotation marks may differ.
+  function quoteSpan(text, quote) {
+    const words = quote.trim().split(/\s+/).filter(Boolean).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/["“”„«»]/g, "[\"“”„«»]").replace(/['’‘]/g, "['’‘]"));
+    if (!words.length) return null;
+    const edges = ["(?<![\\p{L}\\p{N}]|\\p{L}['’]|\\d[.,'’])", "(?![\\p{L}\\p{N}]|['’]\\p{L}|[.,'’]\\d)"];
+    const match = new RegExp(edges[0] + words.join("\\s+") + edges[1], "u").exec(text);
+    return match && [match.index, match.index + match[0].length];
+  }
   function textMatch(message, quote) {
-    const needle = normalize(quote);
-    return needle.length > 0 && normalize(sourceText(message)).includes(needle);
+    return quoteSpan(sourceText(message), quote) !== null;
   }
 
   // Ranking is fixed per mode in this demo; folder and keyword filters are real.
@@ -59,7 +67,7 @@
   }
 
   function renderStatus() {
-    $("#archive-status").innerHTML = `<span class="num">${messages.length}</span> synthetic messages · offline`;
+    $("#archive-status").innerHTML = `<span class="num">${messages.length}</span> synthetic messages, offline`;
     $("#scope-count").textContent = messages.length;
     $$("[data-evidence-count]").forEach((item) => {
       item.textContent = state.findings.length;
@@ -73,7 +81,7 @@
       resetCapture();
     }
     const chips = [state.mode, state.folder.trim() && `Folder: ${state.folder.trim()}`].filter(Boolean)
-      .map((chip) => `<span class="chip">${escape(chip)}</span>`).join("");
+      .map((chip) => `<span>${escape(chip)}</span>`).join("");
     $("#result-summary").innerHTML = `<strong>${plural(list.length, "candidate message", "candidate messages")}</strong>` +
       `<span>for “${escape(state.query || "(no question)")}”, ordered by relevance</span>${chips}`;
     $("#results-list").innerHTML = list.length
@@ -96,14 +104,10 @@
 
   function highlight(paragraph) {
     const quote = $("#quote-input").value.trim();
-    const escaped = escape(paragraph);
-    if (quote.length < 3) return escaped;
-    const lower = paragraph.toLowerCase();
-    const index = lower.length === paragraph.length ? lower.indexOf(quote.toLowerCase()) : paragraph.indexOf(quote);
-    if (index < 0) return escaped;
-    return escape(paragraph.slice(0, index)) +
-      `<mark class="pencil-mark">${escape(paragraph.slice(index, index + quote.length))}</mark>` +
-      escape(paragraph.slice(index + quote.length));
+    const span = quote.length < 3 ? null : quoteSpan(paragraph, quote);
+    if (!span) return escape(paragraph);
+    return `${escape(paragraph.slice(0, span[0]))}<mark class="marked">${escape(paragraph.slice(...span))}</mark>` +
+      escape(paragraph.slice(span[1]));
   }
 
   function renderSheet() {
@@ -113,17 +117,17 @@
       sheet.innerHTML = '<div class="empty"><strong>No message selected.</strong>Broaden the search to read a stored message.</div>';
       return;
     }
-    sheet.innerHTML = `<p class="register">Stored message</p><h2>${escape(message.subject)}</h2>` +
+    sheet.innerHTML = `<p class="label">Stored message</p><h2>${escape(message.subject)}</h2>` +
       `<dl class="headers"><dt>From</dt><dd>${escape(message.from.name)} &lt;${escape(message.from.address)}&gt;</dd>` +
       `<dt>To</dt><dd>${message.to.map(escape).join(", ")}</dd><dt>Date</dt><dd class="num">${isoTime(message.date)}</dd>` +
       `<dt>Folder</dt><dd>${escape(message.folder)}</dd></dl>` +
       `<div class="body">${message.body.map((paragraph) => `<p>${highlight(paragraph)}</p>`).join("")}` +
       (message.quoted.length
-        ? `<div class="quoted"><p class="register">Quoted history</p>${message.quoted.map((line) => `<p>${highlight(line)}</p>`).join("")}</div>`
+        ? `<div class="quoted"><p class="label">Quoted history</p>${message.quoted.map((line) => `<p>${highlight(line)}</p>`).join("")}</div>`
         : "") +
       "</div>" +
       (message.attachments.length
-        ? `<div class="attachments"><p class="register">${plural(message.attachments.length, "attachment", "attachments")}</p><ul>` +
+        ? `<div class="attachments"><p class="label">${plural(message.attachments.length, "attachment", "attachments")}</p><ul>` +
           message.attachments.map((name) => `<li><span>${escape(name)}</span><small>name recorded</small></li>`).join("") + "</ul></div>"
         : '<p class="attachments hint">No attachments recorded</p>') +
       `<p class="provenance">Synthetic ID ${escape(message.id)} · rank score ${message.score[state.mode].toFixed(2)} (${state.mode}). ` +
@@ -195,13 +199,13 @@
 
   function entry(finding) {
     const message = byId(finding.messageId);
-    return `<article class="entry"><div class="entry-register"><span class="entry-id">F-${pad(finding.id, 4)}</span>` +
-      `<span>${isoDate(message.date)}</span><span class="category">${escape(finding.category)}</span>` +
+    return `<article class="entry"><div class="entry-details"><span class="entry-id">F-${pad(finding.id, 4)}</span>` +
+      `<span>${isoDate(message.date)}</span><span>${escape(finding.category)}</span>` +
       `<span>${relevance(finding.relevance)}</span>` +
       `<span class="${finding.verified ? "status-match" : "status-unmatched"}">${finding.verified ? "text match" : "unverified"}</span></div>` +
       `<div class="entry-body"><h3>${escape(message.subject)}</h3><p class="entry-source">${escape(message.from.name)} ` +
-      `&lt;${escape(message.from.address)}&gt;</p><blockquote class="entry-quote${finding.verified ? "" : " is-unmatched"}">` +
-      `${escape(finding.quote)}</blockquote><p><b>Why it matters</b> · ${escape(finding.summary)}</p>` +
+      `&lt;${escape(message.from.address)}&gt;</p><blockquote class="entry-quote">` +
+      `<span class="${finding.verified ? "marked" : "not-marked"}">${escape(finding.quote)}</span></blockquote><p><b>Why it matters:</b> ${escape(finding.summary)}</p>` +
       `<div class="entry-actions"><button class="link-button" type="button" data-remove-finding="${finding.id}">Remove from this demo</button></div>` +
       "</div></article>";
   }
@@ -317,6 +321,7 @@
     });
     if (page === "inspect") renderInspect();
     if (page === "export") renderExport();
+    $("#tools").open = false;
     $("#main-content").focus({ preventScroll: true });
     window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   }
@@ -330,7 +335,7 @@
     { label: "People & names", detail: "Derived", page: "people" },
     { label: "Connections", detail: "Derived", page: "connections" },
     { label: "Live mailbox", detail: "Disabled here", page: "mailbox" },
-    { label: "Switch light", detail: "Day / night", action: () => toggleTheme() },
+    { label: "Switch theme", detail: "Light or dark", action: () => toggleTheme() },
   ];
   function matchingCommands(query) {
     const needle = query.toLowerCase();
@@ -359,6 +364,7 @@
   function openPalette() {
     const palette = $("#command-palette");
     if (palette.open) return;
+    $("#tools").open = false;
     $("#command-filter").value = "";
     renderCommands();
     palette.showModal();
@@ -368,16 +374,13 @@
   function currentTheme() {
     const explicit = document.documentElement.dataset.theme;
     if (explicit) return explicit;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "night" : "day";
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
   function renderThemeButton() {
-    const night = currentTheme() === "night";
-    const button = $("#theme-toggle");
-    button.innerHTML = night ? "Use light theme" : "Use dark theme";
-    button.setAttribute("aria-pressed", String(night));
+    $("#theme-toggle").textContent = currentTheme() === "dark" ? "Use light theme" : "Use dark theme";
   }
   function toggleTheme() {
-    const next = currentTheme() === "night" ? "day" : "night";
+    const next = currentTheme() === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     try {
       window.localStorage.setItem("mailarium-demo-theme", next);
@@ -431,6 +434,15 @@
     $("#command-open").addEventListener("click", openPalette);
     $("#command-filter").addEventListener("input", (event) => renderCommands(event.target.value));
     $("#command-filter").addEventListener("keydown", runFirstMatch);
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest("#tools")) $("#tools").open = false;
+    });
+    $("#tools").addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      $("#tools").open = false;
+      $("#tools summary").focus();
+    });
+    $("#tools").addEventListener("toggle", renderThemeButton);
     document.addEventListener("keydown", (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();

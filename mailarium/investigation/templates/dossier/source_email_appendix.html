@@ -3,40 +3,29 @@
 <h2 id="source-emails">Source Email Appendix</h2>
 {% if source_emails %}
 {% for email in source_emails %}
-<div class="email-card" id="appendix-{{ email.appendix_number }}">
-  <div class="email-card-header">
-    <strong>{{ email.appendix_number }}</strong> &mdash;
-    <strong>From:</strong> {{ email.sender_name | visible }} &lt;{{ email.sender_email | visible }}&gt; &middot;
-    <strong>Date:</strong> {{ email.date_formatted }}<br>
-    <strong>Subject:</strong> {{ email.subject | visible }}
-    {% if email.to %}<br><strong>To:</strong> {{ email.to | visible }}{% endif %}
-    {% if email.cc %}<br><strong>CC:</strong> {{ email.cc | visible }}{% endif %}
-    {% if email.bcc %}<br><strong>BCC:</strong> {{ email.bcc | visible }}{% endif %}
-    {% if email.folder %}<br><strong>Folder:</strong> {{ email.folder | visible }}{% endif %}
-    {% if email.evidence_refs_str %}<br><strong>Evidence:</strong> {{ email.evidence_refs_str }}{% endif %}
-    <br><strong>UID:</strong> <span style="font-family:monospace;font-size:10px">{{ email.uid }}</span> &middot;
-    <strong>SHA-256:</strong> <span style="font-family:monospace;font-size:9px">{{ email.content_sha256_display }}</span>
-  </div>
+<section class="source-email" id="appendix-{{ email.appendix_number }}">
+  <h3>{{ email.appendix_number }}: {{ email.subject | visible }}</h3>
+  <dl class="fields">
+    <dt>From</dt><dd>{{ email.sender_name | visible }} &lt;{{ email.sender_email | visible }}&gt;</dd>
+    {% if email.to %}<dt>To</dt><dd>{{ email.to | visible }}</dd>{% endif %}
+    {% if email.cc %}<dt>CC</dt><dd>{{ email.cc | visible }}</dd>{% endif %}
+    {% if email.bcc %}<dt>BCC</dt><dd>{{ email.bcc | visible }}</dd>{% endif %}
+    <dt>Date</dt><dd>{{ email.date_formatted }}</dd>
+    {% if email.folder %}<dt>Folder</dt><dd>{{ email.folder | visible }}</dd>{% endif %}
+    {% if email.evidence_refs_str %}<dt>Evidence</dt><dd>{{ email.evidence_refs_str }}</dd>{% endif %}
+    <dt>UID</dt><dd class="identifier">{{ email.uid }}</dd>
+    <dt>SHA-256</dt><dd class="identifier">{{ email.content_sha256_display }}</dd>
+    {% if email.has_attachments %}<dt>Attachments ({{ email.attachment_count }})</dt><dd>{% for att in email.attachment_list %}{{ att.name | visible }}{% if att.mime_type %} ({{ att.mime_type }}){% endif %}{% if att.size_display %}, {{ att.size_display }}{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</dd>{% endif %}
+  </dl>
   {% for q in email.evidence_quotes %}
-  <div class="evidence-quote-banner">
-    <span class="quote-ref">{{ q.evidence_number }}</span>
-    <span class="badge badge-category badge-{{ q.category }}">{{ q.category }}</span>
-    &ldquo;<span class="quote-text">{{ q.quote }}</span>&rdquo;
-  </div>
+  <p class="source-label">{{ q.evidence_number }}, {{ q.category }}</p>
+  {{ parts.quote(q.quote, q.quote_found) }}
   {% endfor %}
   {% for source in email.source_texts %}
-  <div class="email-card-source">{{ source.label | capitalize }}</div>
-  <div class="email-card-body">{{ source.text or '(no body text available)' }}</div>
+  <p class="source-label">{{ source.label | capitalize }}</p>
+  <div class="email-card-body">{{ parts.stored_text(source.text, email.evidence_quotes | selectattr('quote_found') | map(attribute='quote')) }}</div>
   {% endfor %}
-  {% if email.has_attachments %}
-  <div class="attachment-bar">
-    <strong>Attachments ({{ email.attachment_count }}):</strong>
-    {% for att in email.attachment_list %}
-      {{ att.name | visible }}{% if att.mime_type %} ({{ att.mime_type }}){% endif %}{% if att.size_display %} - {{ att.size_display }}{% endif %}{% if not loop.last %}, {% endif %}
-    {% endfor %}
-  </div>
-  {% endif %}
-</div>
+</section>
 {% endfor %}
 {% else %}
 <p>No source emails found.</p>

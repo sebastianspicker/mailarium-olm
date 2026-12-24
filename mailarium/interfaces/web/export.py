@@ -13,7 +13,7 @@ from mailarium.investigation.evidence_exporter import EvidenceExporter
 from mailarium.platform.repo_paths import validate_new_output_path
 
 from .capture import render_capture_source
-from .presentation import relevance_label, single_line_markup
+from .presentation import quote_markup, relevance_label, single_line_markup
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -223,7 +223,7 @@ def _render_export_result(db: ArchiveDatabase, result: dict[str, Any]) -> None:
         }
         st.markdown(
             single_line_markup(
-                "<dl class='export-detail'>"
+                "<dl class='value-list'>"
                 + "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>" for label, value in fields.items())
                 + "</dl>"
             ),
@@ -242,14 +242,14 @@ def _render_included_findings(db: ArchiveDatabase, items: list[dict[str, Any]]) 
     """Show the actual included records with optional source inspection."""
     for item in items[:20]:
         verified = bool(item.get("verified"))
+        quote = quote_markup(str(item.get("key_quote") or ""), verified=verified)
         st.markdown(
             single_line_markup(
                 "<div class='export-finding'>"
-                f"<span class='register'>F-{int(item['id']):04d} · {escape(str(item.get('category') or ''))} · "
-                f"{escape(relevance_label(item.get('relevance')))} · {'text match' if verified else 'unverified'}</span>"
+                f"<span class='label'>F-{int(item['id']):04d}, {escape(str(item.get('category') or ''))}, "
+                f"{escape(relevance_label(item.get('relevance')))}, {'text match' if verified else 'unverified'}</span>"
                 f"<h3>{escape(str(item.get('subject') or '(no subject)'))}</h3>"
-                f"<blockquote class='evidence-quote{'' if verified else ' is-unmatched'}'>"
-                f"{escape(str(item.get('key_quote') or ''))}</blockquote>"
+                f"<blockquote class='evidence-quote'>{quote}</blockquote>"
                 f"<h4>Why it matters</h4><p>{escape(str(item.get('summary') or ''))}</p></div>"
             ),
             unsafe_allow_html=True,

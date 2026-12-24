@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -18,11 +17,9 @@ if TYPE_CHECKING:
 from mailarium.platform.repo_paths import validate_new_output_path
 from mailarium.platform.sanitization import apply_privacy_guardrails
 
-from .formatting import write_new_file
+from .formatting import template_environment, write_new_file
 
 logger = logging.getLogger(__name__)
-
-_TEMPLATE_DIR = Path(__file__).parent / "templates"
 
 
 class ReportGenerationError(RuntimeError):
@@ -128,7 +125,7 @@ class ReportGenerator:
 
     def _render_html(self, title: str, render_payload: dict[str, Any], privacy_guardrails: dict[str, Any]) -> str:
         try:
-            from jinja2 import Environment, FileSystemLoader
+            env = template_environment()
         except ImportError as exc:
             raise ReportGenerationError("Jinja2 is required for report generation. Run: pip install jinja2") from exc
 
@@ -139,10 +136,6 @@ class ReportGenerator:
         response_times_render = _list_value(render_payload, "response_times")
 
         try:
-            env = Environment(
-                loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-                autoescape=True,
-            )
             template = env.get_template("report.html")
             html = template.render(
                 title=render_payload.get("title") or title,

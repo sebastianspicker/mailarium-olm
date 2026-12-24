@@ -1,20 +1,33 @@
-# Base theme for Streamlit-rendered internals (data grids, menus, date pickers).
-# The token stylesheet in mailarium/interfaces/web/styles.py owns the visible
-# design and its day/night switch; these values mirror its night tokens.
+# Theme for the parts Streamlit draws itself (data grids, menus, date pickers).
+# The stylesheet in mailarium/interfaces/web/styles.py owns the visible design.
+# scripts/design_assets.py writes the two color sections from mailarium/platform/design.py.
 [theme]
-base = "dark"
-primaryColor = "#ef8c66"
-backgroundColor = "#141311"
-secondaryBackgroundColor = "#1b1a17"
-textColor = "#ede7db"
-borderColor = "#36332d"
-dataframeBorderColor = "#36332d"
-dataframeHeaderBackgroundColor = "#1b1a17"
-font = "Seravek, 'Gill Sans Nova', 'Segoe UI', 'Noto Sans', sans-serif"
-headingFont = "'Iowan Old Style', Charter, 'Bitstream Charter', Georgia, serif"
-codeFont = "'PT Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace"
-baseRadius = "2px"
+font = "'Avenir Next', 'Segoe UI', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif"
+codeFont = "Menlo, Consolas, 'DejaVu Sans Mono', monospace"
+baseRadius = "6px"
 showWidgetBorder = true
+
+# design:begin
+[theme.light]
+primaryColor = "#0b4f6c"
+backgroundColor = "#eef2f4"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#10202b"
+borderColor = "#6f808a"
+linkColor = "#0b4f6c"
+dataframeBorderColor = "#c9d3d9"
+dataframeHeaderBackgroundColor = "#eef2f4"
+
+[theme.dark]
+primaryColor = "#7cc4e0"
+backgroundColor = "#0f1c24"
+secondaryBackgroundColor = "#0a151b"
+textColor = "#eaf0f3"
+borderColor = "#728692"
+linkColor = "#7cc4e0"
+dataframeBorderColor = "#33474f"
+dataframeHeaderBackgroundColor = "#0f1c24"
+# design:end
 
 [server]
 headless = true

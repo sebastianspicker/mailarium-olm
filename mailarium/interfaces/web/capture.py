@@ -33,7 +33,7 @@ def render_evidence_capture(*, database: ArchiveDatabase, uid: str) -> None:
         chips = "".join(f"<span>{escape(value)}</span>" for value in context)
         st.markdown(
             single_line_markup(
-                "<div class='capture-context'><span class='register'>Found while asking</span>"
+                "<div class='capture-context'><span class='label'>Found while asking</span>"
                 f"<div class='search-control-chips'>{chips}</div></div>"
             ),
             unsafe_allow_html=True,
@@ -56,7 +56,7 @@ def render_evidence_capture(*, database: ArchiveDatabase, uid: str) -> None:
 
 
 def render_capture_source(source: dict[str, Any], *, highlight: str = "") -> None:
-    """Render stored source text with the same escaping as Inspect, underlining a literal quote."""
+    """Render stored source text with the same escaping as Inspect, marking a literal quote."""
     body = source.get("forensic_body_text") or source.get("body_text") or source.get("raw_body_text") or ""
     metadata = dict(source)
     attachments = source.get("attachments") or []
@@ -69,7 +69,7 @@ def render_capture_source(source: dict[str, Any], *, highlight: str = "") -> Non
 
 def _render_capture_controls(db: ArchiveDatabase, uid: str) -> str:
     """Keep editable draft values separate from widget lifecycle and return the current quote."""
-    st.markdown("<div class='capture-margin-heading'>Your finding</div>", unsafe_allow_html=True)
+    st.markdown("<h2 class='capture-heading'>Your finding</h2>", unsafe_allow_html=True)
     draft_key = f"capture-draft-{uid}"
     draft = st.session_state.get(draft_key, {})
     key_prefix = hashlib.sha256(uid.encode()).hexdigest()[:20]

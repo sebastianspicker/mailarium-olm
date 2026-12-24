@@ -30,9 +30,9 @@ def render_search_page(*, retriever: Any, sort_options: dict[str, str], page_siz
     messages = archive.queries.email_count() if archive is not None else indexed
     if stage == "Search":
         with st.container(key="search-desk"):
-            main_column, margin_column = st.columns([0.64, 0.36])
-            with margin_column:
-                st.markdown(_search_margin_html(messages, indexed), unsafe_allow_html=True)
+            main_column, help_column = st.columns([0.64, 0.36])
+            with help_column:
+                st.markdown(_search_help_html(messages, indexed), unsafe_allow_html=True)
             with main_column:
                 st.markdown(
                     "<div class='search-heading search-landing-heading'>"
@@ -100,15 +100,15 @@ def _init_search_state() -> None:
     st.session_state.setdefault("web_thread_id", None)
 
 
-def _search_margin_html(messages: int, indexed: int) -> str:
-    """Explain, in the margin, what a ranked search can and cannot establish."""
+def _search_help_html(messages: int, indexed: int) -> str:
+    """Explain beside the form what a ranked search can and cannot establish."""
     count = f"<span class='num'>{messages:,}</span> {'message' if messages == 1 else 'messages'}"
     if indexed:
         scope = f"{count}, held on this machine."
     else:
         scope = f"{count}, none indexed yet." if messages else "Nothing is indexed yet."
     return (
-        "<aside class='search-margin' aria-label='How search works'><span class='register'>How this search reads</span><dl>"
+        "<aside class='search-help' aria-label='How search works'><h2>How this search reads</h2><dl>"
         "<dt>Meaning first</dt><dd>Semantic search finds messages about your question even when the wording differs.</dd>"
         "<dt>Exact words</dt><dd>Turn on Hybrid search under More filters to add keyword matching.</dd>"
         "<dt>Candidates, not answers</dt><dd>Ranking decides what to read first. Only the stored text can support a finding.</dd>"
@@ -474,11 +474,11 @@ def _thread_summary_html(results: list[Any]) -> str:
     """Build escaped thread counts, date range, and a bounded participant summary."""
     participants = list(dict.fromkeys(_thread_sender(result) for result in results))
     dates = [str(result.metadata.get("date", ""))[:10] for result in results if result.metadata.get("date")]
-    date_range = f" &middot; <span class='num'>{min(dates)}</span> to <span class='num'>{max(dates)}</span>" if dates else ""
+    date_range = f", <span class='num'>{min(dates)}</span> to <span class='num'>{max(dates)}</span>" if dates else ""
     overflow = f" (+{len(participants) - 5})" if len(participants) > 5 else ""
     return single_line_markup(
         "<div class='thread-summary'>"
-        f"<span class='num'>{len(results)}</span> messages &middot; <span class='num'>{len(participants)}</span> participants"
+        f"<span class='num'>{len(results)}</span> messages, <span class='num'>{len(participants)}</span> participants"
         f"{date_range}<br/><span>Participants: "
         f"{html_escape(', '.join(participants[:5]))}{overflow}</span></div>"
     )
@@ -494,12 +494,12 @@ def _thread_email_html(index: int, result: Any) -> str:
     metadata = result.metadata
     email_type = metadata.get("email_type", "original")
     kind = {"reply": "Reply", "forward": "Forward"}.get(email_type, "")
-    kind_html = f"<span class='register'>{kind}</span>" if kind else ""
+    kind_html = f"<span class='label'>{kind}</span>" if kind else ""
     body = result.text[:800] if len(result.text) > 800 else result.text
-    truncated = "<span class='register'>Excerpt · first 800 characters</span>" if len(result.text) > 800 else ""
+    truncated = "<span class='label'>Excerpt: first 800 characters</span>" if len(result.text) > 800 else ""
     return single_line_markup(
         f"<div class='thread-email{' is-reply' if kind else ''}'><div class='thread-email-header'>"
-        f"<span class='register'>{index:02d}</span><strong>{html_escape(_thread_sender(result))}</strong>{kind_html}"
+        f"<span class='num'>{index}.</span><strong>{html_escape(_thread_sender(result))}</strong>{kind_html}"
         f"<span class='num'>{html_escape(str(metadata.get('date', '?'))[:10])}</span>"
         f"<span class='thread-email-subject'>{html_escape(str(metadata.get('subject', '?')))}</span>"
         f"</div><div class='thread-email-body'>{_document_body_html(body)}</div>{truncated}</div>"

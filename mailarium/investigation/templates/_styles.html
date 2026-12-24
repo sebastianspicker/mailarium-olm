@@ -1,0 +1,81 @@
+<style>
+  /* Shared by every export. Stored mail sits on a sheet; marker yellow stands only for quoted words that were found. */
+  :root { {{ tokens | safe }} --font: {{ font | safe }}; --mono: {{ mono | safe }}; }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 56rem; padding: 2rem 2rem 3rem; background: var(--desk); color: var(--ink); font: 400 15px/1.5 var(--font); }
+  h1, h2, h3 { margin: 0; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
+  h1 { font-size: 1.9rem; letter-spacing: -.015em; }
+  h2 { margin: 2.5rem 0 .75rem; font-size: 1.35rem; break-after: avoid; }
+  h3 { margin: 1.5rem 0 .4rem; font-size: 1.05rem; break-after: avoid; }
+  p { margin: .5rem 0; overflow-wrap: anywhere; }
+  a { color: var(--action); }
+  .identifier { font-family: var(--mono); font-size: .85em; overflow-wrap: anywhere; }
+  .muted { color: var(--ink-2); }
+
+  .document-header { padding-bottom: 1.25rem; border-bottom: 2px solid var(--ink); }
+  .document-header .wordmark { display: block; width: 131px; height: 24px; margin-bottom: 2rem; }
+  .document-header p { margin: .3rem 0 0; color: var(--ink-2); }
+
+  .marked { background: var(--marker); color: var(--marker-ink); padding: .06em 0; border-bottom: 2px solid var(--marker-ink); -webkit-box-decoration-break: clone; box-decoration-break: clone; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .not-marked { text-decoration: underline dashed var(--warn) 2px; text-underline-offset: .25em; }
+  .quote { margin: .75rem 0; padding: .7rem .9rem; background: var(--sheet); border: 1px solid var(--line); line-height: 1.75; white-space: pre-wrap; }
+
+  .verification-banner, .privacy-banner { margin: 1.25rem 0; padding: .75rem 1rem; border: 1px solid; border-radius: 6px; font-weight: 600; }
+  .banner-ok { color: var(--ok); }
+  .banner-warn, .privacy-banner { color: var(--warn); }
+  .privacy-banner div { font-weight: 400; color: var(--ink); }
+
+  .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin: 1.25rem 0; }
+  .facts div { display: flex; align-items: baseline; gap: .4rem; }
+  .facts dt, .facts dd { white-space: nowrap; }
+  .facts dt { color: var(--ink-2); }
+  .facts dd { margin: 0; font-size: 1.25rem; font-weight: 600; font-variant-numeric: lining-nums tabular-nums; }
+
+  table { width: 100%; border-collapse: collapse; font-size: .92em; }
+  table.is-narrow { width: auto; min-width: 20rem; }
+  th, td { padding: .4rem 1rem .4rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: break-word; }
+  th { border-bottom-color: var(--control); font-weight: 500; color: var(--ink-2); white-space: nowrap; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  .is-num { text-align: right; font-variant-numeric: lining-nums tabular-nums; }
+  .nowrap { white-space: nowrap; }
+  .bar { height: .8rem; min-width: 2px; background: var(--ink-2); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+  .finding { padding: 1.25rem 0; border-top: 1px solid var(--control); }
+  .finding h3 { margin-top: 0; }
+  .finding-facts { display: flex; flex-wrap: wrap; gap: .2rem 1.25rem; color: var(--ink-2); }
+  .finding-facts strong, .status { font-weight: 600; }
+  .status-ok { color: var(--ok); }
+  .status-warn { color: var(--warn); }
+
+  .fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .15rem 1rem; margin: .75rem 0; }
+  .fields dt { color: var(--ink-2); }
+  .fields dd { margin: 0; overflow-wrap: anywhere; }
+
+  .source-email { margin: 0 0 1.75rem; }
+  .source-email h3 { margin-top: 0; }
+  .source-label { margin: .9rem 0 .3rem; font-size: .87em; font-weight: 500; color: var(--ink-2); }
+  .appendix-body, .email-card-body, .email-body { padding: 1.25rem 1.4rem; background: var(--sheet); border: 1px solid var(--line); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .contents { break-inside: avoid; }
+  .contents ol { margin: 0; padding-left: 1.25rem; }
+  .relationship-card { padding: .75rem 0; border-top: 1px solid var(--line); break-inside: avoid; }
+  .relationship-card h3 { margin-top: 0; }
+
+  .document-footer { margin-top: 2.5rem; padding-top: .9rem; border-top: 1px solid var(--control); font-size: .87em; color: var(--ink-2); }
+
+  @page { size: A4; margin: 18mm 16mm 20mm; @bottom-right { content: "Page " counter(page) " of " counter(pages); font: 8pt {{ font | safe }}; color: var(--ink-2); } }
+  @media print {
+    body { max-width: none; padding: 0; background: none; font-size: 10pt; }
+    .page-break { break-before: page; }
+    .page-break + h2 { margin-top: 0; }
+    .quote, .verification-banner, .privacy-banner { break-inside: avoid; }
+    .finding-facts, .fields { break-inside: avoid; }
+    p, .appendix-body, .email-card-body, .email-body { orphans: 3; widows: 3; }
+    a { color: inherit; }
+  }
+  @media screen and (max-width: 40rem) {
+    body { padding: 1rem; }
+    table { display: block; overflow-x: auto; }
+    .appendix-body, .email-card-body, .email-body { padding: 1rem; }
+  }
+</style>
