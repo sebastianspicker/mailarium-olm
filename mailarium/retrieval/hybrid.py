@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from typing import TYPE_CHECKING, Any
 
 from .models import SearchResult
@@ -60,28 +60,36 @@ class SparseRetriever:
         self._diagnostics = diagnostics
         self._index: SparseIndex | None = None
         self._build_revision: str | None = None
+        self._build_lock = threading.Lock()
 
     @property
     def index(self) -> SparseIndex | None:
         """Return the sparse index once a query has built it."""
         return self._index
 
-    def ranked_ids(self, query: str, top_k: int) -> list[str] | None:
+    def ranked_ids(self, query: str, top_k: int, allowed_ids: Set[str] | None = None) -> list[str] | None:
         """Try learned sparse retrieval. Returns None if unavailable."""
         db = self._database
-        if not self._encoder.embedder.has_sparse or db is None:
+        if db is None:
             return None
         try:
+            if not self._encoder.embedder.has_sparse:
+                return None
             sparse_index = self._current_index(db)
             if not sparse_index.is_built or sparse_index.doc_count == 0:
                 self._record("status", "empty")
                 return None
             self._record_coverage(sparse_index)
-            return self._query_ids(sparse_index, query, top_k)
+            return self._query_ids(sparse_index, query, top_k, allowed_ids)
         except Exception:
             self._record("status", "error")
             logger.debug("Sparse retrieval failed", exc_info=True)
             return None
+
+    def is_partial(self) -> bool:
+        """Report whether some chunks of the collection have no sparse vector, so sparse hits alone miss them."""
+        collection_count, _revision = collection_revision(self._collection)
+        return collection_count > 0 and self._index is not None and self._index.doc_count != collection_count
 
     def release(self) -> list[Any]:
         """Drop the sparse index and archive reference, returning the index for closing."""
@@ -89,33 +97,39 @@ class SparseRetriever:
         self._database = None
         return [index]
 
-    def _current_index(self, db: ArchiveDatabase) -> Any:
-        """Create or refresh the sparse index against the collection revision."""
-        if self._index is None:
-            from .sparse_index import SparseIndex
+    def _current_index(self, db: ArchiveDatabase) -> SparseIndex:
+        """Create or refresh the sparse index only when the collection revision changes."""
+        index = self._index
+        if index is None:
+            # Concurrent first searches wait for one cold build instead of each building.
+            with self._build_lock:
+                if self._index is None:
+                    from .sparse_index import SparseIndex
 
-            self._index = SparseIndex()
-            # Read the revision before building so a checkpoint during the build triggers a rebuild.
-            revision = _index_revision(self._collection)
-            self._index.build_from_db(
-                db,
-                model_id=self._settings.sparse_model,
-                model_revision=self._settings.sparse_model_revision,
-            )
-            self._build_revision = revision
-            return self._index
+                    self._index = self._built_index(db, SparseIndex())
+                return self._index
         try:
-            revision = _index_revision(self._collection)
-            if self._build_revision != revision:
-                self._index.build_from_db(
-                    db,
-                    model_id=self._settings.sparse_model,
-                    model_revision=self._settings.sparse_model_revision,
-                )
-                self._build_revision = revision
+            # A rebuild already in progress keeps serving the published snapshot.
+            if self._build_revision != _index_revision(self._collection) and self._build_lock.acquire(blocking=False):
+                try:
+                    self._built_index(db, index)
+                finally:
+                    self._build_lock.release()
         except Exception:
             logger.debug("Skipping sparse index staleness check", exc_info=True)
-        return self._index
+        return index
+
+    def _built_index(self, db: ArchiveDatabase, index: SparseIndex) -> SparseIndex:
+        """Fill the index from storage while the caller holds the build lock."""
+        # Read the revision before building so a checkpoint during the build triggers a rebuild.
+        revision = _index_revision(self._collection)
+        index.build_from_db(
+            db,
+            model_id=self._settings.sparse_model,
+            model_revision=self._settings.sparse_model_revision,
+        )
+        self._build_revision = revision
+        return index
 
     def _record(self, key: str, value: Any) -> None:
         debug = self._diagnostics.search_debug
@@ -129,7 +143,7 @@ class SparseRetriever:
         """Preserve full versus partial sparse-index diagnostics."""
         collection_count, _revision = collection_revision(self._collection)
         indexed_docs = int(sparse_index.doc_count)
-        partial = collection_count > 0 and indexed_docs != collection_count
+        partial = self.is_partial()
         self._record(
             "coverage",
             {"status": "partial" if partial else "full", "indexed_docs": indexed_docs, "collection_docs": int(collection_count)},
@@ -139,13 +153,13 @@ class SparseRetriever:
                 "Sparse coverage incomplete (%d/%d); continuing with partial sparse retrieval", indexed_docs, collection_count
             )
 
-    def _query_ids(self, sparse_index: Any, query: str, top_k: int) -> list[str] | None:
+    def _query_ids(self, sparse_index: Any, query: str, top_k: int, allowed_ids: Set[str] | None) -> list[str] | None:
         """Encode the query and return sparse-hit IDs while retaining status diagnostics."""
         query_sparse = self._encoder.embedder.encode_sparse_query([query])
         if not query_sparse or not query_sparse[0]:
             self._record("status", "query_encoding_empty")
             return None
-        results = sparse_index.search(query_sparse[0], top_k=top_k)
+        results = sparse_index.search(query_sparse[0], top_k=top_k, allowed_ids=allowed_ids)
         self._record("status", "ok")
         return [chunk_id for chunk_id, _ in results] if results else None
 
@@ -161,16 +175,14 @@ class BM25Retriever:
         self._build_revision: str | None = None
         self._build_lock = threading.Lock()
 
-    def ranked_ids(self, query: str, top_k: int) -> list[str] | None:
+    def ranked_ids(self, query: str, top_k: int, allowed_ids: Set[str] | None = None) -> list[str] | None:
         """BM25 keyword retrieval fallback."""
         try:
             bm25_index = self._current_index()
             if not bm25_index.is_built:
                 return None
-            results = self._search_results(bm25_index, query, top_k)
+            results = self._search_results(bm25_index, query, top_k, allowed_ids)
             return [chunk_id for chunk_id, _ in results] if results else None
-        except ImportError:
-            return None
         except Exception:
             logger.debug("BM25 retrieval failed", exc_info=True)
             return None
@@ -208,17 +220,12 @@ class BM25Retriever:
             logger.debug("Skipping BM25 staleness check", exc_info=True)
         return index
 
-    def _search_results(self, bm25_index: Any, query: str, top_k: int) -> Any:
-        """Use diagnostic search when available, retaining fallback search semantics."""
-        diagnostic_search = getattr(bm25_index, "search_with_diagnostics", None)
-        if not callable(diagnostic_search):
-            return bm25_index.search(query, top_k=top_k)
-        diagnostic_result = diagnostic_search(query, top_k=top_k)
-        if not isinstance(diagnostic_result, tuple) or len(diagnostic_result) != 2:
-            return bm25_index.search(query, top_k=top_k)
-        results, diagnostics = diagnostic_result
-        if isinstance(diagnostics, dict):
-            self._diagnostics.record_search_debug("bm25_diagnostics", dict(diagnostics))
+    def _search_results(
+        self, bm25_index: BM25Index, query: str, top_k: int, allowed_ids: Set[str] | None
+    ) -> list[tuple[str, float]]:
+        """Search BM25 and keep its diagnostics for the current request."""
+        results, diagnostics = bm25_index.search_with_diagnostics(query, top_k=top_k, allowed_ids=allowed_ids)
+        self._diagnostics.record_search_debug("bm25_diagnostics", diagnostics)
         return results
 
 
@@ -246,30 +253,37 @@ class HybridFusion:
         fetch_size: int,
         *,
         retrieval_policy: RetrievalPolicy | None = None,
+        allowed_ids: Set[str] | None = None,
     ) -> list[SearchResult]:
         """Merge semantic and keyword results using query-adaptive weighted RRF.
 
-        Prefers learned sparse vectors when available, falling back to BM25 otherwise.
+        Prefers learned sparse vectors when available. BM25 joins them while some chunks
+        have no sparse vector, and replaces them when they are unavailable.
+        ``allowed_ids`` restricts the keyword hits to the chunks that pass the metadata filters.
         """
         policy = retrieval_policy or resolve_retrieval_policy(query)
         try:
-            keyword_ids = self._keyword_ids(query, fetch_size)
+            keyword_ids = self._keyword_ids(query, fetch_size, allowed_ids)
             if not keyword_ids:
                 return semantic_results
             merged = self._merged_results(semantic_results, keyword_ids, policy)
             self._record_fusion(policy)
             return merged
-        except ImportError:
-            logger.warning("rank_bm25 not installed; hybrid search disabled")
-            return semantic_results
         except Exception:
             logger.warning("Hybrid merge failed, returning semantic-only results", exc_info=True)
             return semantic_results
 
-    def _keyword_ids(self, query: str, fetch_size: int) -> list[str] | None:
-        """Prefer learned sparse retrieval and retain BM25 as its fallback."""
-        sparse_ids = self._sparse.ranked_ids(query, fetch_size)
-        return sparse_ids if sparse_ids is not None else self._bm25.ranked_ids(query, fetch_size)
+    def _keyword_ids(self, query: str, fetch_size: int, allowed_ids: Set[str] | None) -> list[str] | None:
+        """Prefer learned sparse retrieval, with BM25 for the chunks it does not cover or as its fallback."""
+        sparse_ids = self._sparse.ranked_ids(query, fetch_size, allowed_ids)
+        if sparse_ids is not None and not self._sparse.is_partial():
+            return sparse_ids
+        bm25_ids = self._bm25.ranked_ids(query, fetch_size, allowed_ids)
+        if sparse_ids is None or bm25_ids is None:
+            return bm25_ids if sparse_ids is None else sparse_ids
+        from .bm25_index import reciprocal_rank_fusion
+
+        return reciprocal_rank_fusion(sparse_ids, bm25_ids)[:fetch_size]
 
     def _merged_results(
         self,

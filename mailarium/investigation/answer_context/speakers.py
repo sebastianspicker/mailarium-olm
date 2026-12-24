@@ -14,13 +14,9 @@ if TYPE_CHECKING:
 
 _EMAIL_CANDIDATE_RE = re.compile(r"(?i)(?:mailto:)?([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})")
 _FROM_HEADER_RE = re.compile(r"(?im)^from:\s*(.+)$")
-
-
-def _segment_rows_for_uid(db: ArchiveDatabase | None, uid: str) -> list[dict[str, Any]]:
-    """Return persisted conversation segments for one email, if available."""
-    if db is None or not uid:
-        return []
-    return db.queries.message_segments_for_email(uid)
+# A header field, a separator, or an attribution that ends with a colon.
+_HEADER_LINE_RE = re.compile(r"\s*(?:[^\W\d_][\w -]{0,20}:(?:\s|$)|[-_*=]{3,}|.{0,200}[-:]\s*$)")
+_RECIPIENT_LINE_RE = re.compile(r"(?im)^(?:to|an|cc|bcc|kopie):.*$")
 
 
 def _normalize_attributed_email(value: str) -> str:
@@ -37,7 +33,7 @@ def _normalize_attributed_email(value: str) -> str:
 def _quoted_block_candidates(segment_text: str, authored_email: str) -> list[str]:
     """Return unique non-authored email candidates visible in one quoted block."""
     candidates: list[str] = []
-    for match in _EMAIL_CANDIDATE_RE.finditer(segment_text or ""):
+    for match in _EMAIL_CANDIDATE_RE.finditer(_RECIPIENT_LINE_RE.sub("", segment_text or "")):
         email = _normalize_attributed_email(match.group(0))
         if not email or email == authored_email:
             continue
@@ -46,12 +42,19 @@ def _quoted_block_candidates(segment_text: str, authored_email: str) -> list[str
     return candidates
 
 
-def _quoted_from_header_candidate(segment_text: str, authored_email: str) -> str:
-    """Return one quoted speaker email from a visible ``From:`` header, if unambiguous."""
-    match = _FROM_HEADER_RE.search(segment_text or "")
+def _leading_header(segment_text: str) -> str:
+    """Return the header lines a segment starts with; a header further down belongs to an older message."""
+    lines = (segment_text or "").splitlines()
+    end = next((index for index, line in enumerate(lines) if line.strip() and not _HEADER_LINE_RE.match(line)), len(lines))
+    return "\n".join(lines[:end])
+
+
+def _quoted_from_header_candidate(segment_text: str) -> str:
+    """Return the speaker named by the ``From:`` header above the text, the message author included, if unambiguous."""
+    match = _FROM_HEADER_RE.search(_leading_header(segment_text))
     if not match:
         return ""
-    candidates = _quoted_block_candidates(match.group(1), authored_email)
+    candidates = _quoted_block_candidates(match.group(1), "")
     if len(candidates) == 1:
         return candidates[0]
     return ""
@@ -70,18 +73,12 @@ def _reply_context_identities(full_email: dict[str, Any] | None, authored_email:
     return reply_context_from, list(dict.fromkeys(identities))
 
 
-def _quoted_reply_context_identities(segment_text: str, authored_email: str) -> list[str]:
-    """Return unique quoted reply-context identities visible in one segment."""
-    normalized_authored_email = authored_email.strip().lower()
-    quoted_reply_context = extract_reply_context(segment_text, "", "reply")
+def _quoted_reply_context_from(segment_text: str) -> str:
+    """Return the sender of the reply header visible inside one segment."""
+    quoted_reply_context = extract_reply_context(_leading_header(segment_text), "", "reply")
     if not quoted_reply_context or not quoted_reply_context.from_email:
-        return []
-    quoted_from = _normalize_attributed_email(quoted_reply_context.from_email)
-    quoted_to = [_normalize_attributed_email(identity) for identity in quoted_reply_context.to_emails]
-    reply_context_identities = [
-        identity for identity in [quoted_from, *quoted_to] if identity and identity != normalized_authored_email
-    ]
-    return list(dict.fromkeys(reply_context_identities))
+        return ""
+    return _normalize_attributed_email(quoted_reply_context.from_email)
 
 
 def _quote_attribution_details(
@@ -90,31 +87,40 @@ def _quote_attribution_details(
     authored_email: str,
     conversation_context: dict[str, Any] | None,
     segment_text: str = "",
+    segment_type: str = "quoted_reply",
+    depth: int = 1,
 ) -> dict[str, Any]:
     """Return one normalized quote-attribution decision with explicit ambiguity state."""
     normalized_authored_email = authored_email.strip().lower()
-    quoted_from_header = _quoted_from_header_candidate(segment_text, normalized_authored_email)
-    quoted_reply_context_identities = _quoted_reply_context_identities(segment_text, normalized_authored_email)
-    quoted_block_emails = _quoted_block_candidates(segment_text, normalized_authored_email)
+    quoted_from_header = _quoted_from_header_candidate(segment_text) or _quoted_reply_context_from(segment_text)
+    # An unprefixed block may be the author's own inline reply, and message-level context names only the direct quote.
+    quoted_block_emails = (
+        _quoted_block_candidates(segment_text, normalized_authored_email) if segment_type == "quoted_reply" else []
+    )
     reply_context_from, reply_context_identities = _reply_context_identities(full_email, normalized_authored_email)
+    is_direct_quote = segment_type == "quoted_reply" and depth == 1
+    if not is_direct_quote:
+        reply_context_from = ""
 
     if quoted_from_header:
         return _attribution_decision(quoted_from_header, "quoted_from_header", 0.85, "explicit_header")
-    if len(quoted_reply_context_identities) == 1:
-        return _quoted_reply_context_decision(quoted_reply_context_identities[0], reply_context_from)
-    if len(quoted_block_emails) == 1:
+    if len(quoted_block_emails) == 1 and reply_context_from in ("", quoted_block_emails[0]):
         return _quoted_block_decision(quoted_block_emails[0], reply_context_from)
-    if reply_context_from and not quoted_block_emails and not quoted_reply_context_identities:
+    if reply_context_from and len(quoted_block_emails) < 2:
         return _attribution_decision(
             reply_context_from,
             "reply_context_from",
             0.8,
             "reply_context_fallback",
             "Quoted ownership is inferred from the visible reply context because "
-            "the quoted block has no explicit identity markers.",
+            + (
+                "the only address in the quoted block is mentioned in its text."
+                if quoted_block_emails
+                else "the quoted block has no explicit identity markers."
+            ),
             downgraded=True,
         )
-    unique_alternatives = _conversation_alternatives(conversation_context, normalized_authored_email)
+    unique_alternatives = _conversation_alternatives(conversation_context, normalized_authored_email) if is_direct_quote else []
     if len(unique_alternatives) == 1:
         return _attribution_decision(
             unique_alternatives[0],
@@ -157,17 +163,6 @@ def _attribution_decision(
     }
 
 
-def _quoted_reply_context_decision(speaker_email: str, reply_context_from: str) -> dict[str, Any]:
-    """Assign high-confidence quoted ownership when reply-context identity corroborates the speaker."""
-    corroborated = bool(reply_context_from and reply_context_from == speaker_email)
-    return _attribution_decision(
-        speaker_email,
-        "reply_context_from_corroborated" if corroborated else "quoted_block_reply_context",
-        0.8 if corroborated else 0.72,
-        "corroborated_reply_context",
-    )
-
-
 def _quoted_block_decision(speaker_email: str, reply_context_from: str) -> dict[str, Any]:
     """Calibrate quoted-block ownership lower unless reply context corroborates the sole candidate."""
     corroborated = bool(reply_context_from and reply_context_from == speaker_email)
@@ -184,10 +179,8 @@ def _quoted_block_decision(speaker_email: str, reply_context_from: str) -> dict[
 def _conversation_alternatives(conversation_context: dict[str, Any] | None, authored_email: str) -> list[str]:
     """Return unique normalized participants other than the message author as attribution alternatives."""
     participants = as_dict(conversation_context).get("participants", [])
-    alternatives = [
-        str(participant).strip().lower() for participant in participants if participant and participant != authored_email
-    ]
-    return list(dict.fromkeys(alternatives))
+    normalized = [str(participant).strip().casefold() for participant in participants if participant]
+    return list(dict.fromkeys(participant for participant in normalized if participant != authored_email.casefold()))
 
 
 def _speaker_attribution_for_candidate(
@@ -199,11 +192,9 @@ def _speaker_attribution_for_candidate(
     sender_name: str,
     conversation_context: dict[str, Any] | None,
     full_email: dict[str, Any] | None,
-    segments: list[dict[str, Any]] | None = None,
+    segments: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Build authored vs quoted speaker hints for one candidate."""
-    if segments is None:
-        segments = _segment_rows_for_uid(db, uid)
     if not segments:
         return None
     authored_email, authored_name = _canonical_sender_for_candidate(
@@ -249,6 +240,8 @@ def _quoted_speaker_block(
         authored_email=sender_email,
         conversation_context=conversation_context,
         segment_text=str(segment.get("text") or ""),
+        segment_type=segment_type,
+        depth=int(segment.get("depth") or 0),
     )
     return {
         "segment_ordinal": int(segment.get("ordinal") or 0),
@@ -262,6 +255,15 @@ def _quoted_speaker_block(
         "downgraded_due_to_quote_ambiguity": bool(quote_attribution.get("downgraded_due_to_quote_ambiguity", True)),
         "text": str(segment.get("text") or ""),
     }
+
+
+def _quoted_speaker_for_candidate(candidate: dict[str, Any], speaker: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the speaker of the quoted segment behind one candidate, or an unresolved marker."""
+    ordinal = as_dict(candidate.get("provenance")).get("segment_ordinal")
+    for block in as_dict(speaker).get("quoted_blocks", []):
+        if block["segment_ordinal"] == ordinal:
+            return {key: value for key, value in block.items() if key != "text"}
+    return {"speaker_email": "", "quote_attribution_status": "unresolved"}
 
 
 def _canonical_sender_for_candidate(

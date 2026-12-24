@@ -1,4 +1,4 @@
-"""The ``search`` command: one filtered query rendered as rich, plain, or JSON output."""
+"""The ``search`` command: one filtered query rendered as rich or JSON output."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 import sys
 from typing import TYPE_CHECKING, Any, Literal
 
-from mailarium.interfaces.cli.console import print_rich_or_plain, rich_text
+from mailarium.interfaces.cli.console import make_console, rich_text
 from mailarium.interfaces.presentation import serialize_results
 from mailarium.platform.sanitization import sanitize_untrusted_text
 
@@ -82,31 +82,27 @@ def run_query(retriever: SearchEngine, query: str, *, as_json: bool, filters: di
     """
     results = retriever.search_filtered(query=query, **filters)
 
+    debug = getattr(retriever, "last_search_debug", None)
+    debug = debug if isinstance(debug, dict) else {}
+    incomplete = bool(debug.get("results_may_be_incomplete"))
+
     if as_json:
-        payload = serialize_results(retriever.settings, query, results)
-        debug = getattr(retriever, "last_search_debug", getattr(retriever, "_last_search_debug", None))
-        if isinstance(debug, dict) and isinstance(debug.get("retrieval_policy"), dict):
+        payload = serialize_results(retriever.settings, query, results, max_body_chars=0, max_response_tokens=0)
+        if isinstance(debug.get("retrieval_policy"), dict):
             payload["retrieval_policy"] = dict(debug["retrieval_policy"])
+        if incomplete:
+            payload["results_may_be_incomplete"] = True
         print(json.dumps(payload, indent=2))
         return 0
 
+    console = make_console()
     if not results:
-        print_rich_or_plain(
-            rich=lambda c: (
-                c.print("[yellow]No matching emails found.[/]"),
-                c.print("[dim]Try refining query terms, sender filter, or date window.[/]"),
-            ),
-            plain=lambda: (
-                print("No matching emails found."),
-                print("Try refining query terms, sender filter, or date window."),
-            ),
-        )
-        return 0
-
-    print_rich_or_plain(
-        rich=lambda c: render_rich(c, query, results),
-        plain=lambda: render_plain(query, results),
-    )
+        console.print("[yellow]No matching emails found.[/]")
+        console.print("[dim]Try refining query terms, sender filter, or date window.[/]")
+    else:
+        render_rich(console, query, results)
+    if incomplete:
+        console.print("[yellow]The filters matched more messages than one search can check, so results may be missing.[/]")
     return 0
 
 
@@ -122,12 +118,15 @@ def render_rich(console, query: str, results) -> None:
     from rich.table import Table
     from rich.text import Text
 
-    scores = [float(r.score) for r in results]
-    avg = sum(scores) / len(scores) if scores else 0.0
+    scores = [float(r.score) for r in results if _has_measured_score(r)]
+    spread = (
+        f"Best: [green]{max(scores):.0%}[/]  Avg: {sum(scores) / len(scores):.0%}  Lowest: {min(scores):.0%}"
+        if scores
+        else "Keyword matches only"
+    )
     console.print(
         Panel(
-            f'[bold]{len(results)}[/] results for [cyan]"{rich_text(query)}"[/]  |  '
-            f"Best: [green]{max(scores):.0%}[/]  Avg: {avg:.0%}  Lowest: {min(scores):.0%}",
+            f'[bold]{len(results)}[/] results for [cyan]"{rich_text(query)}"[/]  |  {spread}',
             title="[bold]Search Results[/]",
             border_style="blue",
         )
@@ -143,6 +142,19 @@ def render_rich(console, query: str, results) -> None:
     _render_rich_detail_panels(console, results, Panel)
 
 
+def _has_measured_score(result: Any) -> bool:
+    """Return whether the score measures similarity; keyword-only hits carry a placeholder."""
+    return getattr(result, "score_calibration", "calibrated") != "synthetic"
+
+
+def _score_label(result: Any) -> tuple[str, str]:
+    """Return the shown score and its style."""
+    if not _has_measured_score(result):
+        return "keyword", "cyan"
+    score = float(result.score)
+    return f"{score:.0%}", "green" if score >= 0.75 else ("yellow" if score >= 0.45 else "red")
+
+
 def _configure_results_table(table: Any) -> None:
     """Add the common result-summary columns to a Rich table."""
     table.add_column("#", style="dim", width=3, justify="right")
@@ -156,11 +168,10 @@ def _configure_results_table(table: Any) -> None:
 def _rich_result_row(index: int, result: Any, text_cls: Any) -> tuple[Any, ...]:
     """Render result row in the stable presentation expected by search CLI rendering."""
     metadata = result.metadata
-    score = float(result.score)
-    score_style = "green bold" if score >= 0.75 else ("yellow" if score >= 0.45 else "red")
+    score, score_style = _score_label(result)
     return (
         str(index),
-        text_cls(f"{score:.0%}", style=score_style),
+        text_cls(score, style=score_style),
         rich_text(str(metadata.get("date", "?"))[:10]),
         rich_text(str(metadata.get("sender_name") or metadata.get("sender_email", "?"))),
         rich_text(str(metadata.get("subject", "(no subject)"))),
@@ -170,10 +181,11 @@ def _rich_result_row(index: int, result: Any, text_cls: Any) -> tuple[Any, ...]:
 
 def _render_rich_detail_panels(console: Any, results: list[Any], panel_cls: Any) -> None:
     """Render rich detail panels in the stable presentation expected by search CLI rendering."""
+    from rich.text import Text
+
     for i, result in enumerate(results, 1):
         metadata = result.metadata
-        score_val = float(result.score)
-        score_style = "green" if score_val >= 0.75 else ("yellow" if score_val >= 0.45 else "red")
+        score, score_style = _score_label(result)
         subject = rich_text(str(metadata.get("subject", "(no subject)")))
         sender = rich_text(str(metadata.get("sender_name") or metadata.get("sender_email", "?")))
         date_val = rich_text(str(metadata.get("date", "?"))[:10])
@@ -183,38 +195,14 @@ def _render_rich_detail_panels(console: Any, results: list[Any], panel_cls: Any)
 
         body = sanitize_untrusted_text(str(result.text or ""))
         preview = rich_text(body[:800] + "..." if len(body) > 800 else body)
+        # Panel would turn ``:name:`` in a plain title string into an emoji, so both are built here.
+        title = f"[bold {score_style}]Result {i}[/]  [{score_style}]{score}[/{score_style}]{type_label}"
+        subtitle = f"{subject}  |  {sender}  |  {date_val}  |  [dim]{uid_short}[/]"
         console.print(
             panel_cls(
                 preview,
-                title=f"[bold {score_style}]Result {i}[/]  [{score_style}]{score_val:.0%}[/{score_style}]{type_label}",
-                subtitle=f"{subject}  |  {sender}  |  {date_val}  |  [dim]{uid_short}[/]",
+                title=Text.from_markup(title, emoji=False),
+                subtitle=Text.from_markup(subtitle, emoji=False),
                 border_style=score_style,
             )
         )
-
-
-def render_plain(query: str, results) -> None:
-    """Render search results in plain text format.
-
-    Args:
-        query: The search query string.
-        results: List of search results to render.
-    """
-    scores = [float(r.score) for r in results]
-    avg = sum(scores) / len(scores) if scores else 0.0
-    print(f'\n  {len(results)} results for "{query}"')
-    print(f"  Best: {max(scores):.0%}  Avg: {avg:.0%}  Lowest: {min(scores):.0%}")
-    print()
-
-    for i, result in enumerate(results, 1):
-        metadata = result.metadata
-        subject = sanitize_untrusted_text(str(metadata.get("subject", "(no subject)")))
-        print(f"{'=' * 70}")
-        print(f"  [Result {i}]  {result.score:.0%}  {subject}")
-        sender = sanitize_untrusted_text(str(metadata.get("sender_name") or metadata.get("sender_email", "?")))
-        date = sanitize_untrusted_text(str(metadata.get("date", "?")))[:10]
-        folder = sanitize_untrusted_text(str(metadata.get("folder", "")))
-        print(f"  From: {sender}  |  {date}  |  {folder}")
-        body = sanitize_untrusted_text(str(result.text or ""))
-        preview = body[:600] + "..." if len(body) > 600 else body
-        print(f"\n  {preview}\n")

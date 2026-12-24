@@ -11,7 +11,7 @@ from typing import Any
 
 import streamlit as st
 
-from .presentation import build_csv_export, build_export_payload
+from .presentation import build_csv_export, build_export_payload, single_line_markup
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ def _document_markup(result: Any, *, highlight: str = "") -> tuple[str, str]:
     metadata_html, conversation_id = _document_metadata_markup(metadata)
     body = _document_body_html(result.text or "", highlight=highlight)
     attachment_html = _document_attachment_markup(metadata)
-    return (
+    document_html = (
         "<article class='archive-document'>"
         "<header><span class='workspace-label'>Stored message</span>"
         f"<h2>{html_escape(_metadata_text(metadata, 'subject', '(no subject)'))}</h2>"
@@ -147,9 +147,9 @@ def _document_markup(result: Any, *, highlight: str = "") -> tuple[str, str]:
         f"{metadata_html}"
         f"{body or _EMPTY_BODY_HTML}"
         f"{attachment_html}"
-        "</article>",
-        conversation_id,
+        "</article>"
     )
+    return single_line_markup(document_html), conversation_id
 
 
 def _document_metadata_markup(metadata: dict[str, Any]) -> tuple[str, str]:
@@ -223,11 +223,14 @@ def _render_source_inspector(
             "Search mode": "Hybrid" if filters.get("hybrid") else "Semantic",
         }
         st.markdown(
-            "<dl class='provenance-list'>"
-            + "".join(
-                f"<div><dt>{html_escape(label)}</dt><dd>{html_escape(str(value))}</dd></div>" for label, value in fields.items()
-            )
-            + "</dl>",
+            single_line_markup(
+                "<dl class='provenance-list'>"
+                + "".join(
+                    f"<div><dt>{html_escape(label)}</dt><dd>{html_escape(str(value))}</dd></div>"
+                    for label, value in fields.items()
+                )
+                + "</dl>"
+            ),
             unsafe_allow_html=True,
         )
         st.caption("Retrieval scores rank candidate messages. They do not establish a finding.")
@@ -328,7 +331,14 @@ def _attachment_names(metadata: dict[str, Any]) -> list[str]:
 
 def _escape_markdown(value: str) -> str:
     """Keep untrusted correspondence labels literal inside Streamlit buttons."""
-    return re.sub(r"([\\`*_{}\[\]()<>#+.!|~-])", r"\\\1", value)
+    escaped = re.sub(r"([\\`*_{}\[\]()<>#+.!|~$:-])", r"\\\1", value)
+    # A backslash does not stop Streamlit's emoji and icon shortcodes; an invisible word joiner does.
+    return escaped.replace("\\:", "\\:\u2060")
+
+
+def _stored_body(email: dict[str, Any]) -> str:
+    """Prefer the forensic body, then the normalized and raw stored text."""
+    return str(email.get("forensic_body_text") or email.get("body_text") or email.get("raw_body_text") or "")
 
 
 def _load_source(result: Any, retriever: Any) -> Any:
@@ -354,11 +364,10 @@ def _load_source(result: Any, retriever: Any) -> Any:
     attachments = full.get("attachments") or []
     if attachments:
         metadata["attachment_names"] = [item.get("name") for item in attachments if isinstance(item, dict) and item.get("name")]
-    body = full.get("forensic_body_text") or full.get("body_text") or full.get("raw_body_text") or ""
     return SimpleNamespace(
         chunk_id=result.chunk_id,
         score=result.score,
         metadata=metadata,
-        text=str(body),
+        text=_stored_body(full),
         source_available=True,
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import heapq
+import io
 import logging
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
 
 from mailarium.platform.repo_paths import validate_new_output_path
 
+from .formatting import write_new_file
+
 logger = logging.getLogger(__name__)
 
 # Maximum entries in per-instance analysis caches.  The graph is static
@@ -21,6 +24,9 @@ logger = logging.getLogger(__name__)
 # is generous while preventing unbounded growth.
 _ANALYSIS_CACHE_MAX = 16
 _BETWEENNESS_CACHE_MAX = 8
+# Simple paths grow exponentially inside a dense contact group, and a worker thread cannot be cancelled.
+# One step is one contact looked at, which bounds both the time and the paths held in memory.
+_MAX_PATH_STEPS = 500_000
 _DatedSenderEvent = tuple[datetime, str]
 
 
@@ -97,6 +103,7 @@ class CommunicationNetwork:
             "total_edges": graph.number_of_edges(),
             "most_connected": [{"email": email, "centrality": round(score, 4)} for email, score in most_connected],
             "communities": [{"members": c} for c in communities[:top_n]],
+            "community_count": len(communities),
             "bridge_nodes": [{"email": email, "betweenness": round(score, 4)} for email, score in bridge_nodes],
         }
         self._analysis_cache[cache_key] = result
@@ -123,7 +130,7 @@ class CommunicationNetwork:
         try:
             n_nodes = cost_graph.number_of_nodes()
             if n_nodes > 100:
-                betweenness = nx.betweenness_centrality(cost_graph, weight="cost", k=min(n_nodes, 100))
+                betweenness = nx.betweenness_centrality(cost_graph, weight="cost", k=min(n_nodes, 100), seed=42)
             else:
                 betweenness = nx.betweenness_centrality(cost_graph, weight="cost")
         except Exception:
@@ -173,6 +180,10 @@ class CommunicationNetwork:
         Returns:
             List of {"nodes": [str], "edges": [{"from": str, "to": str, "weight": int}], "hops": int}
         """
+        return self.search_paths(source, target, max_hops=max_hops, top_k=top_k)[0]
+
+    def search_paths(self, source: str, target: str, max_hops: int = 3, top_k: int = 5) -> tuple[list[dict[str, Any]], bool]:
+        """Run ``find_paths`` and also report whether the expansion limit ended the search early."""
         if max_hops < 1:
             max_hops = 1
         if top_k < 1:
@@ -180,23 +191,24 @@ class CommunicationNetwork:
 
         nx = self._ensure_graph()
         if nx is None:
-            return [{"error": "networkx not installed"}]
+            return [{"error": "networkx not installed"}], False
         graph = self._graph
         if graph is None:
-            return []
+            return [], False
 
         if graph.number_of_nodes() == 0:
-            return []
+            return [], False
 
         # Build undirected graph with inverted weights (1/count) for
         # shortest-path computation: stronger connections = shorter paths.
         undirected = self._weighted_undirected_graph(nx)
 
+        source, target = source.strip().lower(), target.strip().lower()
         if source not in undirected or target not in undirected:
-            return []
+            return [], False
 
         if source == target:
-            return [{"error": "source and target are the same address"}]
+            return [{"error": "source and target are the same address"}], False
 
         return self._shortest_paths(nx, undirected, source, target, max_hops, top_k)
 
@@ -208,14 +220,19 @@ class CommunicationNetwork:
         return undirected
 
     def _shortest_paths(self, nx, graph, source, target, max_hops, top_k):
-        """Collect weighted simple paths with a hard, finite hop boundary."""
+        """Collect weighted simple paths within a finite hop boundary and expansion limit."""
         remaining_hops = nx.single_source_shortest_path_length(graph, target, cutoff=max_hops)
         if source not in remaining_hops:
-            return []
+            return [], False
         paths: list[dict[str, Any]] = []
         frontier: list[tuple[float, int, tuple[str, ...]]] = [(0.0, 0, (source,))]
 
+        neighbors: dict[str, list[str]] = {}
+        steps = 0
+
         while frontier and len(paths) < top_k:
+            if steps >= _MAX_PATH_STEPS:
+                return paths, True
             cost, hops, path_nodes = heapq.heappop(frontier)
             node = path_nodes[-1]
             if node == target:
@@ -230,16 +247,17 @@ class CommunicationNetwork:
             if hops >= max_hops:
                 continue
 
-            for neighbor in sorted(graph.neighbors(node)):
-                if neighbor in path_nodes:
-                    continue
-                if neighbor not in remaining_hops or hops + 1 + remaining_hops[neighbor] > max_hops:
+            if node not in neighbors:
+                neighbors[node] = sorted(neighbor for neighbor in graph.neighbors(node) if neighbor in remaining_hops)
+            steps += 1 + len(neighbors[node])
+            for neighbor in neighbors[node]:
+                if neighbor in path_nodes or hops + 1 + remaining_hops[neighbor] > max_hops:
                     continue
                 edge_cost = float(graph[node][neighbor].get("cost", 1.0))
                 next_path = (*path_nodes, neighbor)
                 heapq.heappush(frontier, (cost + edge_cost, hops + 1, next_path))
 
-        return paths
+        return paths, False
 
     def _path_edges(self, nodes):
         """Serialize path edges with communication counts from both directions."""
@@ -301,6 +319,7 @@ class CommunicationNetwork:
             {"email": str, "top_contacts": [...], "community": [str],
              "bridge_score": float, "send_count": int, "receive_count": int}
         """
+        email_address = email_address.strip().lower()
         top_contacts = self.top_contacts(email_address, limit=limit)
 
         nx = self._ensure_graph()
@@ -329,9 +348,9 @@ class CommunicationNetwork:
             except Exception:
                 logger.debug("community detection failed for %r", email_address, exc_info=True)
 
-            # Send/receive counts from graph edges
-            send_count = sum(data.get("weight", 0) for _, _, data in graph.out_edges(email_address, data=True))
-            receive_count = sum(data.get("weight", 0) for _, _, data in graph.in_edges(email_address, data=True))
+            # Messages, not message-recipient pairs, which the weights of the graph count
+            send_count = self._db.queries.sender_email_count(email_address)
+            receive_count = self._db.queries.recipient_email_count(email_address)
 
         return {
             "email": email_address,
@@ -362,8 +381,9 @@ class CommunicationNetwork:
             return {"error": "communication graph is unavailable"}
 
         output = validate_new_output_path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        nx.write_graphml(graph, str(output))
+        content = io.BytesIO()
+        nx.write_graphml(graph, content)
+        write_new_file(output, content.getvalue())
 
         return {
             "output_path": output_path,
@@ -394,38 +414,31 @@ def _coordinated_timing_windows(
     """Return qualifying non-overlapping sender activity windows."""
     results: list[dict[str, Any]] = []
     last_window_end: datetime | None = None
-    for start_index, (window_start, _) in enumerate(dated_events):
-        # Anchors at the prior inclusive endpoint are part of that result.
-        if last_window_end is not None and window_start <= last_window_end:
-            continue
-
+    senders: collections.Counter[str] = collections.Counter()
+    end_index = 0
+    for start_index, (window_start, sender) in enumerate(dated_events):
+        # The counted events run from the anchor through the inclusive endpoint of its window.
         window_end = window_start + window_delta
-        senders, count = _sender_window_summary(dated_events, start_index, window_end)
-        if len(senders) < 2 or count < min_events:
-            continue
+        while end_index < len(dated_events) and dated_events[end_index][0] <= window_end:
+            senders[dated_events[end_index][1]] += 1
+            end_index += 1
+        count = end_index - start_index
+        # Anchors at the prior inclusive endpoint are part of that result.
+        covered = last_window_end is not None and window_start <= last_window_end
 
-        results.append(
-            {
-                "window_start": window_start.isoformat(),
-                "window_end": window_end.isoformat(),
-                "senders": sorted(senders),
-                "email_count": count,
-            }
-        )
-        last_window_end = window_end
+        if not covered and len(senders) >= 2 and count >= min_events:
+            results.append(
+                {
+                    "window_start": window_start.isoformat(),
+                    "window_end": window_end.isoformat(),
+                    "senders": sorted(senders),
+                    "email_count": count,
+                }
+            )
+            last_window_end = window_end
+
+        senders[sender] -= 1
+        if not senders[sender]:
+            del senders[sender]
 
     return results
-
-
-def _sender_window_summary(
-    dated_events: list[_DatedSenderEvent],
-    start_index: int,
-    window_end: datetime,
-) -> tuple[set[str], int]:
-    """Count events and senders from an anchor through its inclusive endpoint."""
-    senders: set[str] = set()
-    end_index = start_index
-    while end_index < len(dated_events) and dated_events[end_index][0] <= window_end:
-        senders.add(dated_events[end_index][1])
-        end_index += 1
-    return senders, end_index - start_index

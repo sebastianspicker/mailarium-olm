@@ -19,14 +19,6 @@ def _int(value: Any) -> int:
     return int(value) if value else 0
 
 
-def _snippet(text: str, *, max_chars: int = 280) -> str:
-    """Return a compact single-line text preview capped at *max_chars* with a trailing ellipsis."""
-    collapsed = " ".join(text.split())
-    if len(collapsed) <= max_chars:
-        return collapsed
-    return collapsed[: max_chars - 3].rstrip() + "..."
-
-
 def _truthy_strings(values: Any) -> list[str]:
     """Normalize iterable values to strings while discarding falsy entries."""
     return [str(item) for item in (values or []) if item]

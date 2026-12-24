@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 from ..models.analysis import EmailReportInput
@@ -12,6 +13,10 @@ if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
 logger = logging.getLogger(__name__)
+
+_FULL_ADDRESS = re.compile(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+")
+# The archive filter matches substrings, so an exact address is picked out of every substring match.
+_ALL_MATCHES = 1_000_000
 
 
 def _report_warnings(generator: Any) -> list[str]:
@@ -27,7 +32,7 @@ def register(mcp: Any, deps: ToolDepsProto) -> None:
 
     @mcp.tool(
         name="email_report",
-        annotations=deps.idempotent_write_annotations("Generate Email Report"),
+        annotations=deps.write_tool_annotations("Generate Email Report"),
     )
     async def email_report(params: EmailReportInput) -> str:
         """Generate reports: archive overview, network export, or writing analysis.
@@ -67,11 +72,17 @@ def register(mcp: Any, deps: ToolDepsProto) -> None:
 
                 return json_response(CommunicationNetwork(db).export_graphml(params.output_path))
 
-            if params.type == "writing":
-                return _writing_analysis(deps, db, params.sender, params.limit)
-
             return json_error(f"Invalid type: {params.type}. Use 'archive', 'network', or 'writing'.")
 
+        def _writing() -> str:
+            # The analysis may search, which must not happen under the archive-operation lock.
+            db = deps.get_archive_database()
+            if not db:
+                return deps.DB_UNAVAILABLE
+            return _writing_analysis(deps, db, params.sender, params.limit)
+
+        if params.type == "writing":
+            return await deps.offload(_writing)
         return await run_with_db(deps, _work)
 
 
@@ -87,11 +98,20 @@ def _writing_analysis(deps: ToolDepsProto, db: ArchiveDatabase, sender: str | No
 
 
 def _sender_texts(db: ArchiveDatabase, retriever: Any, sender_filter: str, max_texts: int = 50) -> list[str]:
-    """Get email body texts for a sender, preferring the SQLite archive."""
+    """Get email body texts for a sender, preferring the SQLite archive.
+
+    A full address matches that sender only; anything else matches part of the address.
+    """
+    address = sender_filter.casefold() if _FULL_ADDRESS.fullmatch(sender_filter) else None
+
+    def _matches(sender: str | None) -> bool:
+        return address is None or (sender or "").casefold() == address
+
     if db:
         try:
-            emails = db.queries.list_emails_paginated(sender=sender_filter, limit=max_texts, offset=0)
-            uids = [email["uid"] for email in emails.get("emails", [])]
+            limit = _ALL_MATCHES if address else max_texts
+            emails = db.queries.list_emails_paginated(sender=sender_filter, limit=limit, offset=0)
+            uids = [email["uid"] for email in emails.get("emails", []) if _matches(email.get("sender_email"))][:max_texts]
             if uids:
                 full_map = db.queries.get_emails_full_batch(uids)
                 return [full.get("body_text", "") for full in full_map.values() if full and full.get("body_text")][:max_texts]
@@ -99,7 +119,7 @@ def _sender_texts(db: ArchiveDatabase, retriever: Any, sender_filter: str, max_t
             logger.debug("SQLite query failed for sender %r, falling back", sender_filter, exc_info=True)
     try:
         results = retriever.search_filtered(query="email", top_k=max_texts, sender=sender_filter)
-        return [result.text for result in results if result.text]
+        return [result.text for result in results if result.text and _matches(result.metadata.get("sender_email"))]
     except Exception:
         logger.debug("search_filtered failed for sender %r", sender_filter, exc_info=True)
         return []

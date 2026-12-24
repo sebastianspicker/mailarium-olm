@@ -6,27 +6,35 @@ import json
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
-from ..sql import escape_like as _escape_like
+from .custody import compute_content_hash
 
 _WS_RE = re.compile(r"\s+")
-_PUNCT_TRANSLATION = str.maketrans(
+_WRAP = "\x00"  # stands for a line break directly after a hyphen inside a word
+_WRAP_RE = re.compile(r"(?<=[^\W_][-‐‑‒–])[ \t\xa0]*\r?\n[ \t\xa0]*(?=[^\W_])")
+_SOFT_WRAP_RE = re.compile(r"\xad(?=[ \t]*\r?\n)")
+_THREE_DIGITS_RE = re.compile(r"\d{3}(?!\d)")
+_DASH_CLASS = "[-‐‑‒–—−]"
+_HYPHENS = frozenset("-‐‑")
+_SIGNS = frozenset("-‐‑‒–—−+±")
+_DIGIT_SEPARATORS = frozenset(".,':/")
+_TYPOGRAPHY = str.maketrans(
     {
-        "“": '"',
-        "”": '"',
-        "„": '"',
-        "«": '"',
-        "»": '"',
-        "’": "'",
-        "‘": "'",
-        "‚": "'",
-        "–": "-",
-        "—": "-",
-        "−": "-",
+        **dict.fromkeys("“”„‟«»", '"'),
+        **dict.fromkeys("’‘‚‛", "'"),
+        **dict.fromkeys("\xad\u200b\u2060\ufeff"),
         "…": "...",
+        "ﬀ": "ff",
+        "ﬁ": "fi",
+        "ﬂ": "fl",
+        "ﬃ": "ffi",
+        "ﬄ": "ffl",
     }
 )
+_MIN_LOOSE_MATCH_LENGTH = 24
+_BLOCK_BREAK_RE = re.compile(r"\n[ \t]*\n(?:\s*[-\u2013\u2014\u2022*][ \t]+)?|(?:^|\n)[ \t]*[-\u2013\u2014\u2022*][ \t]+")
 _QUOTE_VERIFICATION_FIELDS = ("forensic_body_text", "body_text", "raw_body_text")
 _GERMAN_TRANSLITERATION = str.maketrans(
     {
@@ -59,86 +67,167 @@ def _decode_evidence_row(row: dict[str, Any]) -> dict[str, Any]:
     return decoded
 
 
-def _normalize_ws(text: str) -> str:
-    """Collapse all whitespace (including nbsp) to single spaces and lowercase."""
-    normalized = unicodedata.normalize("NFKC", text).translate(_PUNCT_TRANSLATION)
-    return _WS_RE.sub(" ", normalized.strip()).casefold()
+def _literal_text(text: str) -> str:
+    """Unify whitespace, quotation marks, ligatures and umlaut composition; letters, case and digits stay as written."""
+    composed = _SOFT_WRAP_RE.sub("-", unicodedata.normalize("NFC", text).replace(_WRAP, ""))
+    return _WS_RE.sub(" ", _WRAP_RE.sub(_WRAP, composed.translate(_TYPOGRAPHY)).strip())
 
 
-def _normalize_alnum(text: str) -> str:
-    """Return an alphanumeric-only fallback for OCR/punctuation drift."""
-    return "".join(character for character in _normalize_ws(text) if character.isascii() and character.isalnum())
+def _near_text(text: str) -> str:
+    """Additionally unify case, compatibility characters and German transliteration for near-exact matching."""
+    return _literal_text(unicodedata.normalize("NFKC", text)).casefold().translate(_GERMAN_TRANSLITERATION)
 
 
-def _remove_hyphenated_line_breaks(text: str) -> str:
-    """Join word fragments separated by a hyphen and optional line whitespace."""
-    hyphens = {"-", "‐", "‑", "‒", "–"}
-    output: list[str] = []
+def _is_word(character: str) -> bool:
+    """Tell whether a character belongs to a word, combining marks of non-Latin scripts included."""
+    return bool(character) and (character.isalnum() or character == "_" or unicodedata.category(character).startswith("M"))
+
+
+def _loose_text(near_text: str) -> str:
+    """Drop spacing and punctuation, but keep signs and separators that belong to a number."""
+    kept: list[str] = []
+    for index, character in enumerate(near_text):
+        before, after = near_text[index - 1 : index], near_text[index + 1 : index + 2]
+        sign = character in _SIGNS and after.isdigit() and not _is_word(before)
+        separator = character in _DIGIT_SEPARATORS and before.isdigit() and after.isdigit()
+        if _is_word(character) or separator:
+            kept.append(character)
+        elif sign:
+            kept.append("+" if character in "+±" else "-")
+    return "".join(kept)
+
+
+def _literal_pattern(quote: str) -> re.Pattern[str]:
+    """Match the quote character by character; only dashes and hyphenated line breaks have variants."""
+    parts: list[str] = []
     index = 0
-    while index < len(text):
-        character = text[index]
-        if character not in hyphens:
-            output.append(character)
+    while index < len(quote):
+        character, following = quote[index], quote[index + 1 : index + 2]
+        if character not in _SIGNS or character in "+±":
+            parts.append(re.escape(character))
+            if character.isalpha() and following.isalpha():
+                parts.append(f"(?:{_DASH_CLASS}{_WRAP})?")
+        elif following == _WRAP:
+            joins_word = quote[index - 1].isalpha() and quote[index + 2].isalpha()
+            parts.append(f"(?:{_DASH_CLASS}[{_WRAP} ]?)" + ("?" if joins_word else ""))
             index += 1
-            continue
-        join_target = _hyphen_join_target(text, index, output)
-        if join_target is None:
-            output.append(character)
+        elif following == " ":
+            parts.append(f"{_DASH_CLASS}[{_WRAP} ]")
             index += 1
-            continue
-        index = join_target
-    return "".join(output)
+        else:
+            parts.append(f"{_DASH_CLASS}{_WRAP}?")
+        index += 1
+    return re.compile("".join(parts))
 
 
-def _hyphen_join_target(text: str, index: int, output: list[str]) -> int | None:
-    """Normalize wrapped hyphenated text so near-exact matching can rejoin words."""
-    if not output or not output[-1].isalnum():
-        return None
-    cursor = index + 1
-    while cursor < len(text) and text[cursor] in " \t":
-        cursor += 1
-    if cursor >= len(text) or text[cursor] not in "\r\n":
-        return None
-    if text[cursor : cursor + 2] == "\r\n":
-        cursor += 1
-    cursor += 1
-    while cursor < len(text) and text[cursor] in " \t":
-        cursor += 1
-    return cursor if cursor < len(text) and text[cursor].isalnum() else None
+def _context(text: str) -> tuple[str, str]:
+    """Return the next two characters, ignoring invisible format characters."""
+    visible = [character for character in text if unicodedata.category(character) != "Cf"]
+    return "".join(visible[:1]), "".join(visible[1:2])
 
 
-def _normalize_near_exact(text: str) -> str:
-    """Return conservative German/OCR-tolerant normalization for near-exact verification."""
-    normalized = unicodedata.normalize("NFKC", text).translate(_PUNCT_TRANSLATION)
-    normalized = _remove_hyphenated_line_breaks(normalized)
-    normalized = normalized.replace("ﬁ", "fi").replace("ﬂ", "fl")
-    normalized = normalized.casefold().translate(_GERMAN_TRANSLITERATION)
-    normalized = _WS_RE.sub(" ", normalized.strip())
-    return normalized
+def _cuts_word_before(first: str, second: str, near: str, far: str) -> bool:
+    """Tell whether a quote starting with ``first`` begins inside a word, a compound or a number."""
+    if near == _WRAP:
+        return True
+    if _is_word(first):
+        return _is_word(near) or (near in _HYPHENS and _is_word(far))
+    if first in _DIGIT_SEPARATORS:
+        return second.isdigit() and near.isdigit()
+    return first in _SIGNS and _is_word(near) and (first in _HYPHENS or second.isdigit())
 
 
-def _normalize_near_exact_alnum(text: str) -> str:
-    """Strip non-ASCII alphanumerics after OCR-tolerant quote normalization."""
-    return "".join(character for character in _normalize_near_exact(text) if character.isascii() and character.isalnum())
+def _cuts_number_before(head: str, near: str, far: str) -> bool:
+    """Tell whether a sign, decimal part or thousands group directly before a leading digit was left out."""
+    if not head[:1].isdigit():
+        return False
+    if near in _SIGNS or (near == " " and far in _SIGNS):
+        return True
+    if near in _DIGIT_SEPARATORS and (far.isdigit() or (near in {".", ","} and far in {"", " ", "("})):
+        return True
+    return near == " " and far.isdigit() and _THREE_DIGITS_RE.match(head) is not None
+
+
+def _cuts_word_after(last: str, previous: str, near: str, far: str) -> bool:
+    """Tell whether a quote ending with ``last`` stops inside a word, a compound or a number."""
+    if near == _WRAP:
+        return True
+    if _is_word(last):
+        joined = _is_word(far) or far == _WRAP
+        return _is_word(near) or (near in _HYPHENS and joined) or (near == "'" and far.isalpha())
+    if last == "'" and _is_word(previous):
+        return _is_word(near)
+    if last in _DIGIT_SEPARATORS:
+        return previous.isdigit() and near.isdigit()
+    return last in _HYPHENS and _is_word(near)
+
+
+def _cuts_number_after(last: str, following: str) -> bool:
+    """Tell whether a decimal part, range end or thousands group directly after a final digit was left out."""
+    if not last.isdigit():
+        return False
+    near, far = _context(following)
+    if far.isdigit() and (near in _DIGIT_SEPARATORS or near in _SIGNS):
+        return True
+    return near == " " and _THREE_DIGITS_RE.match(following[1:]) is not None
+
+
+def _past_emphasis(context: str) -> str:
+    """Skip underscores that emphasise a word; inside a name such as ``file_name`` they stay part of the word."""
+    rest = context.lstrip("_")
+    return context if _is_word(rest[:1]) else rest
+
+
+def _is_whole_match(text: str, start: int, end: int) -> bool:
+    """Accept a match only when it starts and ends at the edge of a word and of a number."""
+    before, after = _past_emphasis(text[max(0, start - 12) : start][::-1]), _past_emphasis(text[end : end + 12])
+    first, second = _context(text[start:end])
+    last, previous = _context(text[start:end][::-1])
+    return not (
+        _cuts_word_before(first, second, *_context(before))
+        or _cuts_number_before(text[start:end], *_context(before))
+        or _cuts_word_after(last, previous, *_context(after))
+        or _cuts_number_after(last, after)
+    )
+
+
+def _contains_quote(surface: str, quote: str) -> bool:
+    """Find the quote in a surface that went through the same normalization."""
+    pattern = _literal_pattern(quote)
+    match = pattern.search(surface)
+    while match is not None:
+        if _is_whole_match(surface, match.start(), match.end()):
+            return True
+        match = pattern.search(surface, match.start() + 1)
+    return False
+
+
+def _stands_in_one_block(surface_text: str, quote: str, normalize: Callable[[str], str]) -> bool:
+    """Look for a quote with a number at its edge inside single paragraphs and list items.
+
+    With all white space unified, a list dash before "5" reads like a minus sign, and "100" at the start of the next
+    paragraph like the end of a number.
+    """
+    if not (quote[:1].isdigit() or quote[-1:].isdigit()):
+        return False
+    return any(_contains_quote(normalize(block), quote) for block in _BLOCK_BREAK_RE.split(surface_text) if block)
 
 
 def _match_state_against_surface(quote: str, surface_text: str) -> str:
-    """Classify candidate text as exact, normalized, partial, or absent on a surface."""
-    normalized_quote = _normalize_ws(quote)
-    if not normalized_quote:
+    """Classify a quote as literal, near-exact, or absent on a surface."""
+    literal_quote = _literal_text(quote)
+    if not literal_quote:
         return ""
-    normalized_surface = _normalize_ws(surface_text)
-    if normalized_quote and normalized_quote in normalized_surface:
+    if _contains_quote(_literal_text(surface_text), literal_quote) or _stands_in_one_block(
+        surface_text, literal_quote, _literal_text
+    ):
         return "exact"
 
-    normalized_quote_alnum = _normalize_alnum(quote)
-    normalized_surface_alnum = _normalize_alnum(surface_text)
-    if len(normalized_quote_alnum) >= 24 and normalized_quote_alnum in normalized_surface_alnum:
-        return "exact"
-
-    near_quote_alnum = _normalize_near_exact_alnum(quote)
-    near_surface_alnum = _normalize_near_exact_alnum(surface_text)
-    if len(near_quote_alnum) >= 24 and near_quote_alnum in near_surface_alnum:
+    near_quote, near_surface = _near_text(quote), _near_text(surface_text)
+    if _contains_quote(near_surface, near_quote) or _stands_in_one_block(surface_text, near_quote, _near_text):
+        return "near_exact_verified"
+    loose_quote = _loose_text(near_quote)
+    if len(loose_quote) >= _MIN_LOOSE_MATCH_LENGTH and loose_quote in _loose_text(near_surface):
         return "near_exact_verified"
     return ""
 
@@ -280,7 +369,7 @@ def _deduped_evidence_surfaces(surfaces: list[tuple[str, str]]) -> list[tuple[st
         compact = text_value.strip()
         if not compact:
             continue
-        dedupe_key = (surface_name, _normalize_ws(compact))
+        dedupe_key = (surface_name, _WS_RE.sub(" ", compact))
         if dedupe_key in seen_texts:
             continue
         seen_texts.add(dedupe_key)
@@ -296,10 +385,10 @@ def quote_verification_state_for_evidence(
     candidate_kind: str = "",
     document_locator: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verify one quote against artifact-scoped surfaces and return verification state."""
+    """Verify one quote against artifact-scoped surfaces; return the state with the surface name and text that matched."""
     compact_quote = str(quote or "").strip()
     if not compact_quote:
-        return {"state": "unverified", "matched_surface": "", "has_surfaces": False}
+        return _verification_state("unverified", has_surfaces=False)
 
     locator = document_locator if isinstance(document_locator, dict) else {}
     normalized_kind = str(candidate_kind or "").strip().casefold()
@@ -310,27 +399,24 @@ def quote_verification_state_for_evidence(
         locator=locator,
     )
     if not surfaces:
-        return {"state": "orphaned", "matched_surface": "", "has_surfaces": False}
+        return _verification_state("orphaned", has_surfaces=False)
 
-    near_exact_surface = ""
+    near_exact: tuple[str, str] | None = None
     for surface_name, surface_text in surfaces:
         state = _match_state_against_surface(compact_quote, surface_text)
         if state == "exact":
-            return {
-                "state": "exact_verified",
-                "matched_surface": surface_name,
-                "has_surfaces": True,
-            }
-        if state == "near_exact_verified" and not near_exact_surface:
-            near_exact_surface = surface_name
+            return _verification_state("exact_verified", surface_name, surface_text)
+        if state == "near_exact_verified" and near_exact is None:
+            near_exact = (surface_name, surface_text)
 
-    if near_exact_surface:
-        return {
-            "state": "near_exact_verified",
-            "matched_surface": near_exact_surface,
-            "has_surfaces": True,
-        }
-    return {"state": "unverified", "matched_surface": "", "has_surfaces": True}
+    if near_exact is not None:
+        return _verification_state("near_exact_verified", *near_exact)
+    return _verification_state("unverified")
+
+
+def _verification_state(state: str, surface: str = "", text: str = "", *, has_surfaces: bool = True) -> dict[str, Any]:
+    """Build the public result of one quote check."""
+    return {"state": state, "matched_surface": surface, "matched_text": text, "has_surfaces": has_surfaces}
 
 
 def list_evidence(
@@ -341,8 +427,10 @@ def list_evidence(
     email_uid: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    newest_first: bool = False,
+    by_relevance: bool = False,
 ) -> dict:
-    """List evidence items with optional filters."""
+    """List evidence items with optional filters, oldest first unless another order is requested."""
     conditions, params = _evidence_filters(category, min_relevance, email_uid=email_uid)
 
     where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -354,7 +442,7 @@ def list_evidence(
     total = total_row["c"]
 
     rows = conn.execute(
-        f"SELECT * FROM evidence_items{where} ORDER BY date ASC LIMIT ? OFFSET ?",  # nosec B608
+        f"SELECT * FROM evidence_items{where} ORDER BY {_evidence_order(newest_first, by_relevance)} LIMIT ? OFFSET ?",  # nosec B608
         [*params, limit, offset],
     ).fetchall()
 
@@ -362,6 +450,12 @@ def list_evidence(
         "items": [_decode_evidence_row(dict(r)) for r in rows],
         "total": total,
     }
+
+
+def _evidence_order(newest_first: bool, by_relevance: bool) -> str:
+    """Return the fixed ordering clause; the id keeps pages stable for equal dates."""
+    order = "date DESC, id DESC" if newest_first else "date ASC, id ASC"
+    return f"relevance DESC, {order}" if by_relevance else order
 
 
 def get_evidence(conn: sqlite3.Connection, evidence_id: int) -> dict | None:
@@ -373,68 +467,69 @@ def get_evidence(conn: sqlite3.Connection, evidence_id: int) -> dict | None:
     return _decode_evidence_row(dict(row)) if row else None
 
 
-def verify_evidence_quotes(conn: sqlite3.Connection) -> dict:
-    """Verify all evidence quotes against artifact-scoped evidence surfaces."""
+_RESULT_KEYS = {
+    "exact_verified": "verified",
+    "near_exact_verified": "near_exact",
+    "orphaned": "orphaned",
+    "unverified": "failed",
+}
+_FAILURE_REASONS = {
+    "near_exact": "similar wording only, not a literal match",
+    "orphaned": "no stored text to compare with",
+    "failed": "quote not found in the stored text",
+}
+
+
+def evidence_content_hash(email_uid: str, category: str, key_quote: str) -> str:
+    """Hash the fields that identify one evidence item: its message, category and quote."""
+    return compute_content_hash(f"{email_uid}|{category}|{key_quote}")
+
+
+def verify_evidence_quotes(conn: sqlite3.Connection, *, email_uid: str | None = None) -> dict[str, Any]:
+    """Check the evidence quotes of the collection or of one message and update changed flags; the caller commits."""
+    conditions, params = _evidence_filters(None, None, email_uid=email_uid)
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
     rows = conn.execute(
-        """SELECT ei.id, ei.key_quote, ei.email_uid, ei.candidate_kind, ei.document_locator_json
-           FROM evidence_items ei
-           LEFT JOIN emails e ON ei.email_uid = e.uid"""
+        "SELECT id, key_quote, email_uid, category, candidate_kind, document_locator_json, verified, content_hash "
+        f"FROM evidence_items{where} ORDER BY id",  # nosec B608
+        params,
     ).fetchall()
 
-    verified_count = 0
-    failed_count = 0
-    orphaned_count = 0
-    near_exact_count = 0
-    failures: list[dict] = []
-    verified_ids: list[tuple[int]] = []
-    failed_ids: list[tuple[int]] = []
-
+    counts = dict.fromkeys(("verified", "failed", "near_exact", "orphaned"), 0)
+    failures: list[dict[str, Any]] = []
+    changed: list[dict[str, int]] = []
+    hash_mismatches: list[int] = []
+    hash_missing: list[int] = []
     for row in rows:
         payload = dict(row)
-        quote = str(payload.get("key_quote") or "").strip()
-        email_uid = str(payload.get("email_uid") or "")
+        quote = str(payload["key_quote"] or "").strip()
+        source_uid = str(payload["email_uid"] or "")
         verification = quote_verification_state_for_evidence(
             conn,
-            email_uid=email_uid,
+            email_uid=source_uid,
             quote=quote,
             candidate_kind=_candidate_kind_from_row(payload),
             document_locator=_candidate_locator_from_row(payload),
         )
+        outcome = _RESULT_KEYS[verification["state"]]
+        counts[outcome] += 1
+        if outcome != "verified":
+            failures.append(_quote_failure(payload, quote, source_uid, outcome))
+        old, new = int(payload["verified"] or 0), int(outcome == "verified")
+        if old != new:
+            changed.append({"evidence_id": payload["id"], "old": old, "new": new})
+        if not payload["content_hash"]:
+            hash_missing.append(payload["id"])
+        elif payload["content_hash"] != evidence_content_hash(source_uid, payload["category"], payload["key_quote"]):
+            hash_mismatches.append(payload["id"])
 
-        if verification["state"] == "orphaned":
-            orphaned_count += 1
-            failed_ids.append((payload["id"],))
-            failures.append(_quote_failure(payload, quote, email_uid, orphaned=True))
-            continue
-
-        if verification["state"] == "exact_verified":
-            verified_count += 1
-            verified_ids.append((payload["id"],))
-        elif verification["state"] == "near_exact_verified":
-            near_exact_count += 1
-            failed_ids.append((payload["id"],))
-        else:
-            failed_count += 1
-            failed_ids.append((payload["id"],))
-            failures.append(_quote_failure(payload, quote, email_uid))
-
-    if verified_ids:
-        conn.executemany(
-            "UPDATE evidence_items SET verified = 1 WHERE id = ?",
-            verified_ids,
-        )
-    if failed_ids:
-        conn.executemany(
-            "UPDATE evidence_items SET verified = 0 WHERE id = ?",
-            failed_ids,
-        )
-    conn.commit()
+    conn.executemany("UPDATE evidence_items SET verified = ? WHERE id = ?", [(c["new"], c["evidence_id"]) for c in changed])
     return {
-        "verified": verified_count,
-        "failed": failed_count,
-        "near_exact": near_exact_count,
-        "orphaned": orphaned_count,
-        "total": verified_count + failed_count + near_exact_count + orphaned_count,
+        **counts,
+        "total": len(rows),
+        "changed": changed,
+        "hash_mismatches": hash_mismatches,
+        "hash_missing": hash_missing,
         "failures": failures,
     }
 
@@ -446,15 +541,15 @@ def evidence_stats(
     min_relevance: int | None = None,
 ) -> dict:
     """Return evidence collection statistics, optionally filtered."""
-    where_manageres: list[str] = []
+    conditions: list[str] = []
     params: list[Any] = []
     if category:
-        where_manageres.append("category = ?")
+        conditions.append("category = ?")
         params.append(category)
     if min_relevance is not None:
-        where_manageres.append("relevance >= ?")
+        conditions.append("relevance >= ?")
         params.append(min_relevance)
-    where_sql = (" WHERE " + " AND ".join(where_manageres)) if where_manageres else ""
+    where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
     total_row = conn.execute(
         f"SELECT COUNT(*) AS c FROM evidence_items{where_sql}",  # nosec B608
@@ -463,7 +558,7 @@ def evidence_stats(
     total = total_row["c"]
 
     verified_row = conn.execute(
-        f"SELECT COUNT(*) AS c FROM evidence_items{where_sql} {'AND' if where_manageres else 'WHERE'} verified = 1",  # nosec B608
+        f"SELECT COUNT(*) AS c FROM evidence_items{where_sql} {'AND' if conditions else 'WHERE'} verified = 1",  # nosec B608
         params,
     ).fetchone()
     verified = verified_row["c"]
@@ -487,6 +582,11 @@ def evidence_stats(
     }
 
 
+def _search_text(value: object) -> str:
+    """Fold case, umlaut composition and whitespace for text search."""
+    return " ".join(unicodedata.normalize("NFC", str(value or "")).casefold().split())
+
+
 def search_evidence(
     conn: sqlite3.Connection,
     *,
@@ -494,11 +594,16 @@ def search_evidence(
     category: str | None = None,
     min_relevance: int | None = None,
     limit: int = 50,
+    offset: int = 0,
+    newest_first: bool = False,
+    by_relevance: bool = False,
 ) -> dict:
     """Search evidence items by text across key_quote, summary, and notes."""
-    conditions = ["(key_quote LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\')"]
-    pattern = f"%{_escape_like(query)}%"
-    params: list[Any] = [pattern, pattern, pattern]
+    # LIKE ignores case for ASCII letters only.
+    conn.create_function("evidence_fold", 1, _search_text, deterministic=True)
+    fields = ("key_quote", "summary", "notes")
+    conditions = ["(" + " OR ".join(f"instr(evidence_fold({field}), ?) > 0" for field in fields) + ")"]
+    params: list[Any] = [_search_text(query)] * len(fields)
 
     if category:
         conditions.append("category = ?")
@@ -515,8 +620,8 @@ def search_evidence(
     ).fetchone()
 
     rows = conn.execute(
-        f"SELECT * FROM evidence_items{where} ORDER BY date ASC LIMIT ?",  # nosec B608
-        [*params, limit],
+        f"SELECT * FROM evidence_items{where} ORDER BY {_evidence_order(newest_first, by_relevance)} LIMIT ? OFFSET ?",  # nosec B608
+        [*params, limit, offset],
     ).fetchall()
 
     return {
@@ -540,7 +645,7 @@ def evidence_timeline(
     where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
     # B608: `where` is built from hardcoded condition strings; all values are bound as params.
-    sql = f"SELECT * FROM evidence_items{where} ORDER BY date ASC"
+    sql = f"SELECT * FROM evidence_items{where} ORDER BY {_evidence_order(False, False)}"
     if limit is not None and limit >= 0:
         sql += " LIMIT ?"
         params.append(limit)
@@ -576,14 +681,15 @@ def _evidence_filters(
     return conditions, params
 
 
-def _quote_failure(payload: dict[str, Any], quote: str, email_uid: str, *, orphaned: bool = False) -> dict[str, Any]:
-    """Build the redacted public failure record for one unverified quote."""
+def _quote_failure(payload: dict[str, Any], quote: str, email_uid: str, outcome: str) -> dict[str, Any]:
+    """Build the public failure record, with its reason, for one quote that is not verified."""
     failure = {
         "evidence_id": payload["id"],
         "key_quote_preview": quote[:80] + ("..." if len(quote) > 80 else ""),
         "email_uid": email_uid,
+        "reason": _FAILURE_REASONS[outcome],
     }
-    if orphaned:
+    if outcome == "orphaned":
         failure["orphaned"] = True
     return failure
 

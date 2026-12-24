@@ -5,14 +5,20 @@ from __future__ import annotations
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import import_module
 from threading import RLock
 from typing import Any
 from urllib import error, request
 from urllib.parse import urlparse
 
-from .errors import EWSAuthenticationError, EWSConfigurationError, EWSHTTPError, EWSValidationError
+from .errors import (
+    EWSAuthenticationError,
+    EWSConfigurationError,
+    EWSHTTPError,
+    EWSResponseTooLargeError,
+    EWSValidationError,
+)
 
 
 def basic_authorization(username: str, password: str) -> str:
@@ -27,9 +33,9 @@ def basic_authorization(username: str, password: str) -> str:
 class EWSHTTPSSession:
     """Stdlib HTTPS session factory; NTLM loads its optional client lazily."""
 
-    authorization: str | None = None
+    authorization: str | None = field(default=None, repr=False)
     ntlm_username: str | None = None
-    ntlm_password: str | None = None
+    ntlm_password: str | None = field(default=None, repr=False)
 
     def preflight(self) -> None:
         """Validate optional authentication dependencies before a remote claim."""
@@ -186,7 +192,7 @@ class _BoundedRawResponse:
             close = getattr(self._raw, "close", None)
             if callable(close):
                 close()
-            raise EWSValidationError("EWS response exceeds configured size limit")
+            raise EWSResponseTooLargeError("EWS response exceeds configured size limit")
         return data
 
     def read(self, amt: int | None = None, decode_content: bool | None = None, cache_content: bool = False) -> bytes:
@@ -221,11 +227,8 @@ def _buffered_urllib_response(raw: Any, max_response_bytes: int) -> _BufferedRes
     return _BufferedResponse(resolved_status, raw.read(max_response_bytes + 1))
 
 
-DebugSink = Callable[[dict[str, object]], None]
-
-
 class EWSTransport:
-    """Posts SOAP envelopes over HTTPS and never emits SOAP bodies to diagnostics."""
+    """Posts SOAP envelopes over HTTPS and never logs them."""
 
     def __init__(
         self,
@@ -234,7 +237,6 @@ class EWSTransport:
         *,
         timeout_seconds: float = 30.0,
         max_response_bytes: int = 10_000_000,
-        debug_sink: DebugSink | None = None,
     ) -> None:
         """Configure an HTTPS-only SOAP transport with bounded response handling."""
         parsed = urlparse(endpoint)
@@ -248,7 +250,6 @@ class EWSTransport:
         self.session_factory = session_factory
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
-        self.debug_sink = debug_sink
         self._session: Any | None = None
         self._session_lock = RLock()
 
@@ -285,9 +286,8 @@ class EWSTransport:
             )
             body = bytes(response.content)
             if len(body) > self.max_response_bytes:
-                raise EWSValidationError("EWS response exceeds configured size limit")
+                raise EWSResponseTooLargeError("EWS response exceeds configured size limit")
             status_code = int(response.status_code)
-            self._diagnose(operation, status_code, len(envelope), len(body))
             if status_code in {401, 403}:
                 raise EWSAuthenticationError(f"EWS HTTP {status_code}")
             if 300 <= status_code < 400:
@@ -300,15 +300,3 @@ class EWSTransport:
             if status_code >= 400:
                 raise EWSHTTPError(status_code, body)
             return body
-
-    def _diagnose(self, operation: str, status_code: int, request_size: int, response_size: int) -> None:
-        if self.debug_sink is not None:
-            self.debug_sink(
-                {
-                    "host": urlparse(self.endpoint).hostname or "",
-                    "operation": operation,
-                    "status_code": status_code,
-                    "request_size": request_size,
-                    "response_size": response_size,
-                }
-            )

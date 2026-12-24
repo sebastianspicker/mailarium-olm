@@ -6,7 +6,7 @@ from typing import Any
 
 import streamlit as st
 
-from .presentation import build_filter_chip_html
+from .presentation import build_filter_chip_html, single_line_markup
 
 
 def render_results_summary(
@@ -30,10 +30,12 @@ def render_results_summary(
             mode_html += f"<span class='search-mode-indicator is-active {css}'>{html_escape(str(mode))}</span>"
     filter_html = build_filter_chip_html(active_filters)
     st.markdown(
-        "<div class='result-summary'>"
-        f"<strong><span class='num'>{len(results)}</span> candidate {'message' if len(results) == 1 else 'messages'}</strong>"
-        f"<span class='result-sort'>ordered by {html_escape(sort_label.lower())}</span>"
-        f"<span class='result-context'>{mode_html}{filter_html}</span>"
-        "</div>",
+        single_line_markup(
+            "<div class='result-summary'>"
+            f"<strong><span class='num'>{len(results)}</span> candidate {'message' if len(results) == 1 else 'messages'}</strong>"
+            f"<span class='result-sort'>ordered by {html_escape(sort_label.lower())}</span>"
+            f"<span class='result-context'>{mode_html}{filter_html}</span>"
+            "</div>"
+        ),
         unsafe_allow_html=True,
     )

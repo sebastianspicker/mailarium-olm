@@ -39,7 +39,6 @@ class LaneProcessingInput:
     lane_search_top_k: int
     bank_limit: int
     reserve_per_lane: int
-    exact_wording: bool
     base_lane_query: str
 
 
@@ -83,7 +82,6 @@ def _merge_lane_results_for_diagnostics(
     lane_query: str,
     lane_hits: dict[str, list[str]],
     lane_queries_by_key: dict[str, list[str]],
-    exact_wording: bool,
 ) -> list[str]:
     """Merge lane results into combined dict and return reserved keys.
 
@@ -98,7 +96,6 @@ def _merge_lane_results_for_diagnostics(
         lane_query: The query string for this lane.
         lane_hits: Dictionary mapping keys to list of lane IDs that hit them.
         lane_queries_by_key: Dictionary mapping keys to list of queries that hit them.
-        exact_wording: Whether exact wording is requested.
 
     Returns:
         List of keys reserved by this lane (including both regular and segment results).
@@ -110,7 +107,6 @@ def _merge_lane_results_for_diagnostics(
         lane_query=lane_query,
         lane_hits=lane_hits,
         lane_queries_by_key=lane_queries_by_key,
-        exact_wording=exact_wording,
         record_matches_for_all=False,
     )
     for key in _merge_lane_result_set(
@@ -120,7 +116,6 @@ def _merge_lane_results_for_diagnostics(
         lane_query=lane_query,
         lane_hits=lane_hits,
         lane_queries_by_key=lane_queries_by_key,
-        exact_wording=exact_wording,
         record_matches_for_all=True,
     ):
         if key not in lane_reserved_keys:
@@ -214,7 +209,6 @@ def _process_lane_results(context: LaneProcessingInput, state: LaneCollectionSta
         lane_query=context.lane_query,
         lane_hits=state.lane_hits,
         lane_queries_by_key=state.lane_queries_by_key,
-        exact_wording=context.exact_wording,
     )
     _remember_reserved_keys(
         reserved_keys=state.reserved_keys,
@@ -238,7 +232,6 @@ def _collect_lane_results(
     lane_search_top_k: int,
     bank_limit: int,
     reserve_per_lane: int,
-    exact_wording: bool,
 ) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, list[str]], list[str], list[dict[str, Any]]]:
     """Collect results from all query lanes.
 
@@ -252,7 +245,6 @@ def _collect_lane_results(
         lane_search_top_k: Top k for each lane search.
         bank_limit: Maximum items in the evidence bank.
         reserve_per_lane: Maximum number of keys to reserve per lane.
-        exact_wording: Whether exact wording is requested.
 
     Returns:
         A tuple of (combined, lane_hits, lane_queries_by_key, reserved_keys,
@@ -277,7 +269,6 @@ def _collect_lane_results(
                 lane_search_top_k=lane_search_top_k,
                 bank_limit=bank_limit,
                 reserve_per_lane=reserve_per_lane,
-                exact_wording=exact_wording,
                 base_lane_query=base_lane_query,
             ),
             state=state,
@@ -293,7 +284,6 @@ def _merge_lane_result_set(
     lane_query: str,
     lane_hits: dict[str, list[str]],
     lane_queries_by_key: dict[str, list[str]],
-    exact_wording: bool,
     record_matches_for_all: bool,
 ) -> list[str]:
     """Merge a set of lane results into the combined dictionary.
@@ -308,7 +298,6 @@ def _merge_lane_result_set(
         lane_query: The query string for this lane.
         lane_hits: Dictionary mapping keys to list of lane IDs that hit them.
         lane_queries_by_key: Dictionary mapping keys to list of queries that hit them.
-        exact_wording: Whether exact wording is requested.
         record_matches_for_all: If True, record matches for all results.
 
     Returns:
@@ -325,7 +314,7 @@ def _merge_lane_result_set(
                 lane_hits=lane_hits,
                 lane_queries_by_key=lane_queries_by_key,
             )
-        _remember_best_result(combined, key=key, result=result, exact_wording=exact_wording)
+        _remember_best_result(combined, key=key, result=result)
         if key not in lane_reserved_keys:
             lane_reserved_keys.append(key)
     return lane_reserved_keys
@@ -419,7 +408,6 @@ def _search_multi_lane(
     Returns:
         A tuple of (merged_results, lane_diagnostics, empty payload).
     """
-    exact_wording = bool(search_kwargs.get("_exact_wording_requested"))
     combined, lane_hits, lane_queries_by_key, reserved_keys, lane_diagnostics = _collect_lane_results(
         retriever=retriever,
         search_kwargs=search_kwargs,
@@ -428,11 +416,8 @@ def _search_multi_lane(
         lane_search_top_k=lane_search_top_k,
         bank_limit=bank_limit,
         reserve_per_lane=reserve_per_lane,
-        exact_wording=exact_wording,
     )
-    ranked = sorted(
-        combined.items(), key=lambda item: _result_competition_key(item[1], exact_wording=exact_wording), reverse=True
-    )
+    ranked = sorted(combined.items(), key=lambda item: _result_competition_key(item[1]), reverse=True)
     merged_keys = _select_merged_keys(combined=combined, ranked=ranked, reserved_keys=reserved_keys, top_k=top_k)
     merged = [combined[key] for key in merged_keys[:top_k]]
     _annotate_merged_results(merged=merged, lane_hits=lane_hits, lane_queries_by_key=lane_queries_by_key)

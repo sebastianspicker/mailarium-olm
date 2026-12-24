@@ -6,8 +6,26 @@ troubleshooting. Run commands from the repository root unless noted otherwise.
 
 ## Configuration sources and precedence
 
-All Mailarium-owned settings and their defaults are defined in
-`mailarium/platform/settings.py`. The CLI, ingestion entry point, and MCP
+Most settings and their defaults are defined in
+`mailarium/platform/settings.py`. These are read elsewhere:
+
+| Variables | Read in | When |
+| --- | --- | --- |
+| `MAILARIUM_*` | `platform/repo_paths.py` | on use |
+| `EWS_*` and the named credential variables | `mailbox/policy.py`, `mailbox/accounts.py` | on use |
+| `INGEST_BATCH_COOLDOWN`, `INGEST_WAL_CHECKPOINT_INTERVAL`, `INGEST_CHECKPOINT_BUSY_TIMEOUT_MS`, `INGEST_RECORD_OLM_SHA256` | `ingestion/` | per ingest |
+| `ATTACHMENT_OCR_LANG`, `ATTACHMENT_OCR_PSM`, `ATTACHMENT_PDF_OCR_MAX_PAGES` | `ingestion/attachments/` | on use |
+| `SPACY_AUTO_DOWNLOAD`, `SPACY_AUTO_DOWNLOAD_DURING_INGEST` | `ingestion/api.py` | per ingest |
+| `SCAN_SESSION_TTL` | `retrieval/scan_session.py` | on use |
+| `TZ` | `investigation/temporal_analysis.py` | on use |
+| `OLM_MAX_XML_BYTES`, `OLM_MAX_XML_FILES`, `OLM_MAX_TOTAL_XML_BYTES` | `ingestion/olm/parser.py` | per ingest |
+| `ENTITY_TEXT_MAX_CHARS` | `ingestion/enrichment/language_analytics.py` | at import |
+| `MPS_CACHE_CLEAR_ENABLED`, `MPS_CACHE_CLEAR_INTERVAL` | `retrieval/multi_vector_embedder.py` | on use |
+
+A value read at import can come too early for `.env`; set it in the process
+environment. All variables are described in [runtime tuning](RUNTIME_TUNING.md) or below.
+
+The CLI, ingestion entry point, and MCP
 server load `.env` when they start (inside their `main()` functions), without
 replacing variables already present in the process. Streamlit does not load `.env`; it
 uses the launch environment and optional validated path overrides entered in
@@ -51,7 +69,9 @@ private/
 `SQLITE_PATH` selects the canonical SQLite archive.
 `VECTOR_INDEX_PATH` selects derived index files. Relative source-checkout
 paths resolve below the repository root and must remain in an allowed runtime
-root.
+root. An empty value means the default. `~` stands for your home directory in
+runtime, output, and read paths. A relative read path is looked up in the
+working directory first, then below the repository root or runtime home.
 
 An installed package resolves relative runtime data below the operating
 system's per-user data directory. Set an absolute `MAILARIUM_RUNTIME_HOME` to
@@ -61,8 +81,9 @@ override that base. Additional roots must also be absolute:
 - `MAILARIUM_ALLOWED_LOCAL_READ_ROOTS` for local inputs; and
 - `MAILARIUM_ALLOWED_OUTPUT_ROOTS` for exports.
 
-In a source checkout, configured roots extend the built-in `private/` and
-`data/` roots. For installed runtime storage, configured runtime roots extend
+In a source checkout, configured runtime and local-read roots extend the
+built-in `private/` and `data/` roots; for output only `private/` is built in.
+For installed runtime storage, configured runtime roots extend
 `MAILARIUM_RUNTIME_HOME`. An installed operator should configure explicit
 absolute local-read and output roots before using file import or export tools.
 No override disables path validation. Output creation rejects paths outside the
@@ -130,12 +151,21 @@ mailarium admin reset-index --yes
 ```
 
 `--reembed --resume` reconstructs vector state from stored corrected text
-while retaining matching committed vectors. `reset-index` removes derived
-vector state for the configured runtime; confirm the resolved paths before
-accepting it. `--reembed` rebuilds body and attachment-text vectors from
-SQLite. Image-embedding vectors need the original image bytes, so restore them
-with `--reprocess-degraded-attachments --force` against the original `.olm`, or
-re-ingest.
+while retaining matching committed vectors. `reset-index` (like
+`mailarium-ingest --reset-index`) removes the dense and sparse vectors of the
+configured runtime and marks every message as not yet vectorized; confirm the
+resolved paths before accepting it. `--reembed` rebuilds body and
+attachment-text vectors from SQLite. Image-embedding vectors need the original
+image bytes: ingest the original `.olm` again with `--embed-images` to restore
+them. Neither `--reembed` nor `--reprocess-degraded-attachments` creates them.
+Ingesting again after `reset-index` also restores the text vectors, from the
+text stored in SQLite.
+
+The first program of a newer release that opens an older archive upgrades its
+schema in one transaction. A failed or interrupted upgrade leaves the archive
+as it was. Other programs wait for the upgrade and report a locked database if
+it takes longer than their timeout, usually five seconds. An archive written
+by a newer release is refused and not changed.
 
 Analytics backfills read at most 256 candidate messages per page and aggregate
 their attachment and segment surfaces together. Completed pages remain durable
@@ -155,8 +185,8 @@ The helper preserves `private/files/`, `private/context.md`,
 stores, ledgers, run history, stale `data/` databases and indexes, and common
 workspace caches. The dry run is the required way to confirm the exact
 candidate paths before using `--yes`.
-It refuses while an MCP server holds `mcp_server.lock`, and while a metadata
-database holds evidence items or mailbox (EWS) state; deleting that database
+It refuses while an MCP server holds `mcp_server.lock`, while any other process
+has a database open, and while a metadata database holds evidence items or mailbox (EWS) state; deleting that database
 also deletes the custody chain. Export what you need first, then pass
 `--discard-evidence` to purge it.
 
@@ -203,9 +233,19 @@ archive unchanged; the folder cursor still advances past it.
 
 An attachment over a size, count, or per-sync byte limit is stored as metadata
 only (`extraction_state=binary_only`, `failure_reason` names the limit) and
-counted as `attachments_metadata_only`. Calendar, contact, and task items in
+counted as `attachments_metadata_only`. Files postponed only by the per-sync
+limit (`attachment_content_exceeds_sync_budget`) are loaded by later syncs that
+request attachment content, as far as their limit allows. Calendar, contact, and task items in
 mail folders are skipped and counted as `skipped_items`; selecting the
 `calendar`, `contacts`, or `tasks` folder still fails the sync.
+
+A sync adds what Exchange delivers and leaves the rest of an archived message
+alone: thread topic, references, display names, extracted attachment text and
+image vectors stay. An empty remote body never replaces an archived one, and an
+attachment that came from the OLM export stays when the mailbox no longer has
+it. A single item that Exchange cannot deliver is listed with its error code
+under `unavailable` and skipped. A folder that fails is reported with `error`
+while the other folders continue; the command then exits with status 1.
 
 Attachments that the OLM export left without content
 (`failure_reason=attachment_payload_unresolved`) can be recovered from EWS
@@ -225,7 +265,11 @@ run already downloaded. The reprocessing run then handles only the emails with
 a subdirectory in `DIR`.
 
 Use the local interactive CLI to approve or reject proposals. MCP may inspect
-and execute an already approved proposal, but cannot approve one. See the
+and execute an already approved proposal, but cannot approve one. A proposal
+needs a target that was synchronized in its current version. The approval
+screen names the affected message (subject, sender, recipients, or the text of
+a draft) above the raw proposal; control and direction characters appear there
+as escapes. No update or deletion sends a read receipt. See the
 [CLI reference](CLI_REFERENCE.md) for account, sync, triage, proposal, and
 reconciliation commands.
 

@@ -15,9 +15,13 @@ from .body_recovery import BodyRecovery, classify_body_state
 from .conversation_segments import ConversationSegment
 
 _RE_FW_PREFIX = re.compile(
-    r"^(RE|AW|FW|WG|SV|VS|Antw|Doorst)\s*:\s*",
+    r"^(RE|AW|FWD|FW|WG|SV|VS|Antw|Doorst)\s*:\s*",
     re.IGNORECASE,
 )
+
+
+# Stored as the subject of an exported message that has none.
+MISSING_SUBJECT = "(no subject)"
 
 
 def classify_message_type(subject: str, in_reply_to: str) -> str:
@@ -26,7 +30,7 @@ def classify_message_type(subject: str, in_reply_to: str) -> str:
     prefix_match = _RE_FW_PREFIX.match(subj)
     if prefix_match:
         prefix = prefix_match.group(1).upper()
-        if prefix in ("FW", "WG", "DOORST", "VS"):
+        if prefix in ("FW", "FWD", "WG", "DOORST", "VS"):
             return "forward"
         return "reply"
     if in_reply_to:
@@ -169,7 +173,7 @@ class Message:
 
     @cached_property
     def _normalized_body_base(self) -> NormalizedBody:
-        normalized = _select_normalized_body(self.body_text or "", self.body_html or "")
+        normalized = _select_normalized_body(self.body_text or "", self.body_html or "", self.email_type)
         stripped_text = _strip_normalized_quoted_content(normalized.text, self.email_type)
         stripped_text = _strip_normalized_reply_header_tail(stripped_text, self.email_type)
         stripped_text = _strip_normalized_leading_forward_header_block(stripped_text, self.email_type)
@@ -182,7 +186,8 @@ class Message:
         return classify_body_state(
             raw_body_text=self.raw_body_text or self.body_text or "",
             raw_body_html=self.raw_body_html or self.body_html or "",
-            raw_source=self.raw_source or "",
+            # "ews" only marks the origin; it is not mail source text.
+            raw_source="" if self.raw_source == "ews" else self.raw_source or "",
             preview_text=self.preview_text or "",
             clean_body=self._normalized_body_base.text,
             email_type=self.email_type,

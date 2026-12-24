@@ -17,7 +17,7 @@ __all__ = [
     "resolve_retrieval_policy",
 ]
 
-_QUOTED_PHRASE = re.compile(r"(?:\"[^\"\n]+\"|'[^'\n]+')")
+_QUOTED_PHRASE = re.compile(r"(?:\"[^\"\n]+\"|(?<!\w)'[^'\n]+'(?!\w))")
 _EMAIL_TOKEN = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 _FILENAME = re.compile(r"\b[^\s/\\]+\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|eml|msg|zip)\b", re.IGNORECASE)
 _LONG_NUMBER = re.compile(r"\b\d{6,}\b")

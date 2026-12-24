@@ -10,7 +10,7 @@ from mailarium.platform.repo_paths import validate_runtime_path
 from .analytics import render_dashboard_page, render_entity_page, render_network_page
 from .evidence import render_evidence_page
 from .mailbox import render_mailbox_page
-from .search import render_search_page
+from .search import render_missing_archive, render_search_page
 from .shell import bind_archive_session, render_archive_status, render_footer, render_header, render_navigation
 from .styles import PAGE_ICON_SVG, inject_styles
 
@@ -34,11 +34,8 @@ def _render_non_search_page(page: str, runtime: ApplicationRuntime) -> bool:
     """Render a selected non-search page and report whether it was handled."""
     handlers = {
         "Overview": render_dashboard_page,
-        "Dashboard": render_dashboard_page,
         "People": render_entity_page,
-        "Entities": render_entity_page,
         "Connections": render_network_page,
-        "Network": render_network_page,
     }
     handler = handlers.get(page)
     if handler:
@@ -53,9 +50,10 @@ def _render_non_search_page(page: str, runtime: ApplicationRuntime) -> bool:
         render_evidence_export_page(database=runtime.archive_database)
         return True
     if page == "Mailbox":
-        service = runtime.mailbox_service(create_archive=True)
-        if service is None:  # pragma: no cover - create_archive always supplies the canonical archive.
+        service = runtime.mailbox_service()
+        if service is None:
             st.warning("SQLite database not available. Run ingestion first to enable mailbox state.")
+            st.code(str(runtime.sqlite_path), language=None)
             return True
         render_mailbox_page(service=service)
         return True
@@ -101,6 +99,9 @@ def _render_page(page: str, runtime: ApplicationRuntime) -> None:
         return
 
     try:
+        if runtime.archive_database is None:  # The search engine would create an empty archive.
+            render_missing_archive(str(runtime.sqlite_path))
+            return
         retriever = runtime.search_engine
     except (OSError, RuntimeError, ValueError) as exc:
         st.error(f"Runtime paths are invalid or unreadable: {exc}")

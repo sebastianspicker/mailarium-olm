@@ -38,6 +38,17 @@ def serialized_operation(method: Callable[..., Any]) -> Callable[..., Any]:
     return serialized
 
 
+def retry_while_locked[T](write: Callable[[], T], *, attempts: int = 12) -> T:
+    """Repeat a write that another process blocks; every attempt waits as long as the connection allows."""
+    for _attempt in range(attempts - 1):
+        try:
+            return write()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+    return write()
+
+
 def archive_repository(cls: type[Any]) -> type[Any]:
     """Mark a repository's public instance methods as archive operations."""
     for name, value in vars(cls).items():
@@ -73,4 +84,4 @@ class ArchiveRepository:
         return self._session.operation()
 
 
-__all__ = ["ArchiveRepository", "archive_repository", "serialized_operation"]
+__all__ = ["ArchiveRepository", "archive_repository", "retry_while_locked", "serialized_operation"]

@@ -36,6 +36,9 @@
   <strong>Privacy Mode: {{ privacy_guardrails.privacy_mode }}</strong>
   <div>Audience: {{ privacy_guardrails.audience }}</div>
   <div>{{ privacy_guardrails.description }}</div>
+  <div>Redactions:
+    {% for category, count in privacy_guardrails.redaction_summary.category_counts.items() %}{{ category | replace('_', ' ') }}: {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}
+  </div>
 </div>
 {% endif %}
 
@@ -163,7 +166,7 @@
   <tbody>
   {% for r in response_times %}
   <tr>
-    <td>{{ r.sender }}</td>
+    <td>{{ r.replier }}</td>
     <td>{{ "%.1f" | format(r.avg_response_hours) }}</td>
     <td>{{ r.response_count }}</td>
   </tr>

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
-from contextlib import contextmanager
+import time
 from typing import Any
 
+from .offline_loading import offline_model_load
+
 logger = logging.getLogger(__name__)
+
+# A failed load is not repeated by every query, but a long-running process recovers without a restart.
+_LOAD_RETRY_SECONDS = 300.0
 
 
 class SparseEncoderUnavailableError(RuntimeError):
@@ -34,16 +38,21 @@ class SparseTextEncoder:
         self.load_mode = load_mode
         self._model: Any | None = None
         self._load_error: str = ""
+        self._load_failed_at: float | None = None
+        self._load_lock = threading.Lock()
 
     @property
     def is_available(self) -> bool:
         """Load the learned sparse model on demand and retain a diagnostic on failure."""
         if self._model is not None:
             return True
+        if self._load_failed_at is not None and time.monotonic() - self._load_failed_at < _LOAD_RETRY_SECONDS:
+            return False
         try:
             self._load()
-        except (ImportError, OSError, SparseEncoderUnavailableError) as exc:
+        except Exception as exc:
             self._load_error = str(exc)
+            self._load_failed_at = time.monotonic()
             logger.warning("Learned sparse retrieval is unavailable: %s", exc)
             return False
         return self._model is not None
@@ -66,9 +75,13 @@ class SparseTextEncoder:
         }
 
     def _load(self) -> None:
+        """Load the configured encoder once, also when several threads need it first."""
+        with self._load_lock:
+            if self._model is None:
+                self._model = self._loaded_model()
+
+    def _loaded_model(self) -> Any:
         """Instantiate the configured SparseEncoder without remote code and honor local-only mode."""
-        if self._model is not None:
-            return
         try:
             from sentence_transformers import SparseEncoder
         except ImportError as exc:
@@ -82,8 +95,8 @@ class SparseTextEncoder:
         if self.load_mode == "local_only":
             kwargs["local_files_only"] = True
         try:
-            with _offline_model_load(self.load_mode == "local_only"):
-                self._model = SparseEncoder(self.model_name, **kwargs)
+            with offline_model_load(self.load_mode == "local_only"):
+                return SparseEncoder(self.model_name, **kwargs)
         except Exception as exc:
             if self.load_mode == "local_only":
                 raise SparseEncoderUnavailableError(f"Sparse model {self.model_name!r} is not available locally") from exc
@@ -160,56 +173,3 @@ def _sparse_row_to_dict(row: Any) -> dict[int, float]:
 def _positive_weights(weights: dict[Any, Any]) -> dict[int, float]:
     """Coerce token IDs and retain only strictly positive weights."""
     return {int(token_id): float(weight) for token_id, weight in weights.items() if float(weight) > 0}
-
-
-_HUB_OFFLINE_LOCK = threading.Lock()
-_hub_offline_state = {"depth": 0, "previous": False}
-
-
-@contextmanager
-def hub_offline_flag():
-    """Set huggingface_hub's offline flag, which it reads from the environment only once at import.
-
-    Overlapping loads share the flag: the first entry saves the original value and the last exit restores it.
-    """
-    try:
-        from huggingface_hub import constants
-    except ImportError:
-        yield
-        return
-    with _HUB_OFFLINE_LOCK:
-        if _hub_offline_state["depth"] == 0:
-            _hub_offline_state["previous"] = constants.HF_HUB_OFFLINE
-        _hub_offline_state["depth"] += 1
-        constants.HF_HUB_OFFLINE = True
-    try:
-        yield
-    finally:
-        with _HUB_OFFLINE_LOCK:
-            _hub_offline_state["depth"] -= 1
-            if _hub_offline_state["depth"] == 0:
-                constants.HF_HUB_OFFLINE = bool(_hub_offline_state["previous"])
-
-
-@contextmanager
-def _offline_model_load(enabled: bool):
-    """Temporarily force Hugging Face and Transformers offline mode, then restore the environment."""
-    if not enabled:
-        yield
-        return
-    old_hf = os.environ.get("HF_HUB_OFFLINE")
-    old_tx = os.environ.get("TRANSFORMERS_OFFLINE")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    try:
-        with hub_offline_flag():
-            yield
-    finally:
-        if old_hf is None:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        else:
-            os.environ["HF_HUB_OFFLINE"] = old_hf
-        if old_tx is None:
-            os.environ.pop("TRANSFORMERS_OFFLINE", None)
-        else:
-            os.environ["TRANSFORMERS_OFFLINE"] = old_tx

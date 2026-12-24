@@ -33,6 +33,10 @@ class ActorKind(StrEnum):
     SYSTEM = "system"
 
 
+class OutcomeNotRecordedError(RuntimeError):
+    """A mailbox action ran, but its result could not be written to the archive."""
+
+
 @dataclass(frozen=True)
 class MailboxMessageRecord:
     """A source-neutral mailbox item; source identifiers remain external mappings."""

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import logging
-import threading
+from collections.abc import Iterable, Iterator, Set
 from typing import TYPE_CHECKING
+
+import numpy as np
+
+from .inverted_index import InvertedIndex, best_documents
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -15,30 +19,27 @@ logger = logging.getLogger(__name__)
 class SparseIndex:
     """In-memory inverted index built from SQLite-stored sparse vectors.
 
-    Designed for < 100k chunks (~50 MB memory).  Supports dot-product
-    scoring against query sparse vectors from BGE-M3.
+    Supports dot-product scoring against query sparse vectors and needs about
+    eight bytes per stored token weight.
 
     Thread-safe: concurrent MCP calls may trigger searches while a rebuild
-    is in progress.  A read-write lock ensures that ``build_from_*`` swaps
-    the index atomically and searches never see a half-built index.
+    is in progress.  ``build_from_*`` publishes a complete snapshot in one
+    assignment, so searches never see a half-built index.
     """
 
     def __init__(self) -> None:
-        """Initialize empty postings guarded for atomic rebuilds."""
-        self._inverted: dict[int, list[tuple[str, float]]] = {}
-        self._built = False
-        self._doc_count = 0
-        self._lock = threading.Lock()
+        """Start without a snapshot until the first build."""
+        self._snapshot: tuple[InvertedIndex[int], list[str]] | None = None
 
     @property
     def is_built(self) -> bool:
         """Report whether an index snapshot is ready for searching."""
-        return self._built
+        return self._snapshot is not None
 
     @property
     def doc_count(self) -> int:
         """Return the number of documents in the active index snapshot."""
-        return self._doc_count
+        return len(self._snapshot[1]) if self._snapshot is not None else 0
 
     def build_from_db(
         self,
@@ -57,69 +58,42 @@ class SparseIndex:
             )
         )
 
-    def build_from_iterable(self, vectors) -> None:
+    def build_from_iterable(self, vectors: Iterable[tuple[str, dict[int, float]]]) -> None:
         """Build the sparse index from a streaming iterable without materializing the corpus."""
-        self._install_vectors(vectors)
+        chunk_ids: list[str] = []
 
-    def _install_vectors(self, vectors) -> None:
-        """Build temporary postings from an iterable and atomically publish them."""
-        new_inverted: dict[int, list[tuple[str, float]]] = {}
-        doc_count = 0
+        def weights() -> Iterator[dict[int, float]]:
+            for chunk_id, vector in vectors:
+                chunk_ids.append(chunk_id)
+                yield {token_id: weight for token_id, weight in vector.items() if weight > 0}
 
-        for chunk_id, sv in vectors:
-            doc_count += 1
-            for token_id, weight in sv.items():
-                if weight <= 0:
-                    continue
-                new_inverted.setdefault(token_id, []).append((chunk_id, weight))
-
-        with self._lock:
-            self._inverted = new_inverted
-            self._doc_count = doc_count
-            self._built = True
-
-        logger.info(
-            "Sparse index built: %d documents, %d unique tokens",
-            self._doc_count,
-            len(new_inverted),
-        )
+        index: InvertedIndex[int] = InvertedIndex(weights())
+        self._snapshot = (index, chunk_ids)
+        logger.info("Sparse index built: %d documents, %d unique tokens", len(chunk_ids), index.term_count)
 
     def search(
         self,
         query_sparse: dict[int, float],
         top_k: int = 10,
+        allowed_ids: Set[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Search using dot-product scoring against query sparse vector.
 
         Args:
             query_sparse: Query sparse vector {token_id: weight}.
             top_k: Number of results to return.
+            allowed_ids: Chunk IDs that may be returned (default: all).
 
         Returns:
             List of (chunk_id, score) tuples, highest score first.
         """
-        if not self._built or not query_sparse or top_k <= 0:
+        snapshot = self._snapshot
+        if snapshot is None or not query_sparse or top_k <= 0:
             return []
-
-        # Snapshot references under the lock - the actual scoring runs
-        # lock-free since the data structures are swapped atomically
-        # during build and never mutated in-place.
-        with self._lock:
-            inverted = self._inverted
-
-        scores: dict[str, float] = {}
-
-        for token_id, q_weight in query_sparse.items():
-            if q_weight <= 0:
-                continue
-            postings = inverted.get(token_id)
-            if not postings:
-                continue
-            for chunk_id, d_weight in postings:
-                scores[chunk_id] = scores.get(chunk_id, 0.0) + q_weight * d_weight
-
-        if not scores:
-            return []
-
-        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-        return ranked[:top_k]
+        index, chunk_ids = snapshot
+        scores = np.zeros(len(chunk_ids))
+        for token_id, query_weight in query_sparse.items():
+            if query_weight > 0 and (entry := index.postings(token_id)) is not None:
+                _position, documents, document_weights = entry
+                scores[documents] += query_weight * document_weights.astype(np.float64)
+        return [(chunk_ids[i], score) for i, score in best_documents(scores, top_k, chunk_ids, allowed_ids)]

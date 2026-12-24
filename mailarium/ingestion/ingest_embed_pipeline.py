@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,8 @@ _SENTINEL = object()
 EXCHANGE_ENTITY_EXTRACTOR_KEY = "exchange_metadata"
 EXCHANGE_ENTITY_EXTRACTION_VERSION = "1"
 _ENRICHABLE_ATTACHMENT_STATUSES = frozenset({"", "not_requested", "pending"})
+_WRITE_LOCK_WAIT_SECONDS = 60.0
+_WRITE_LOCK_RETRY_SECONDS = 1.0
 
 
 @dataclass
@@ -36,6 +39,10 @@ class _BatchState:
     new_chunks: list[EmailChunk] = field(default_factory=list)
     batch_chunk_ids: list[str] = field(default_factory=list)
     entity_enriched_emails: list[ParsedMessage] = field(default_factory=list)
+    # Stored messages without complete vectors (text chunks rebuilt from SQLite), without a ledger row, or without images.
+    restored_chunks: dict[str, list[EmailChunk]] = field(default_factory=dict)
+    unrecorded_uids: set[str] = field(default_factory=set)
+    image_uids: set[str] = field(default_factory=set)
     email_commit_pending: bool = False
     relational_transaction_open: bool = False
 
@@ -78,6 +85,8 @@ def _attachment_extraction_outcome(states: set[str], *, has_weak_reference: bool
 
 def _image_completion_status(email: ParsedMessage) -> str:
     """Derive image completion from request state and generated image chunks."""
+    from .attachments.text import is_image_attachment
+
     image_requested = bool(getattr(email, "_ingest_image_requested", False))
     if not image_requested:
         return "not_requested"
@@ -85,16 +94,16 @@ def _image_completion_status(email: ParsedMessage) -> str:
     if not attachments or not bool(getattr(email, "has_attachments", False)):
         return "completed"
     image_chunk_count = int(getattr(email, "_ingest_image_chunk_count", 0) or 0)
-    image_attachments = [
-        att
-        for att in attachments
-        if isinstance(att, dict) and str(att.get("extraction_state") or "").strip().lower() == "image_embedding_only"
-    ]
-    if not image_attachments:
-        return "completed"
     if image_chunk_count > 0:
         return "pending"
-    return "degraded"
+    # An image whose text was read by OCR carries that state, so the state alone does not reveal a missing image vector.
+    has_image = any(
+        str(att.get("extraction_state") or "").strip().lower() == "image_embedding_only"
+        or is_image_attachment(str(att.get("name") or ""), str(att.get("mime_type") or "") or None)
+        for att in attachments
+        if isinstance(att, dict)
+    )
+    return "degraded" if has_image else "completed"
 
 
 def _ingest_state_rows(emails: list[ParsedMessage]) -> list[dict[str, object]]:
@@ -133,6 +142,18 @@ def _completed_ingest_rows(rows: list[dict[str, object]]) -> list[dict[str, obje
             completed["image_status"] = "completed"
         completed_rows.append(completed)
     return completed_rows
+
+
+def _image_ingest_rows(state: _BatchState) -> list[dict[str, object]]:
+    """Return the completed image state of stored messages that only gained image vectors."""
+    recorded = {str(row["email_uid"]) for row in state.inserted_ingest_rows}
+    rows = [row for row in state.ingest_rows if row["email_uid"] in state.image_uids and row["email_uid"] not in recorded]
+    return _completed_ingest_rows(rows)
+
+
+def _has_ledger_work(state: _BatchState) -> bool:
+    """Return whether the batch changes the ingest state of any message."""
+    return bool(state.inserted_ingest_rows or state.restored_chunks or state.image_uids)
 
 
 def _is_attachment_chunk(chunk: Any) -> bool:
@@ -197,6 +218,8 @@ class _EmbedPipeline:
 
         self._cooldown = float(os.environ.get("INGEST_BATCH_COOLDOWN", "0"))
         self._wal_checkpoint_interval = int(os.environ.get("INGEST_WAL_CHECKPOINT_INTERVAL", "10"))
+        self._clock: Callable[[], float] = time.monotonic
+        self._sleep: Callable[[float], None] = time.sleep
 
         self.committed_parsed = 0
         self.chunks_added = 0
@@ -232,9 +255,11 @@ class _EmbedPipeline:
             raise self._error
 
     def abort(self) -> BaseException | None:
-        """Best-effort producer-side shutdown without raising consumer failures."""
+        """Discard queued batches and stop after the current one, without raising consumer failures."""
         if self._thread is not None:
             if self._error is None:
+                logger.warning("Stopping ingest: finishing the current batch.")
+                self._discard_queued_batches()
                 self._queue.put(_SENTINEL)
             self._thread.join()
             self._thread = None
@@ -244,6 +269,7 @@ class _EmbedPipeline:
         """Consumer loop - runs in background thread."""
         defer_checkpoints = getattr(self._embedder, "defer_checkpoints", None)
         checkpoint_context = defer_checkpoints() if callable(defer_checkpoints) else nullcontext()
+        all_stored = False
         try:
             with checkpoint_context:
                 while True:
@@ -254,12 +280,17 @@ class _EmbedPipeline:
                     self._process_batch(chunks, emails)
                     if parsed_through is not None:
                         self.committed_parsed = parsed_through
+                all_stored = True
         except BaseException as exc:
+            if all_stored and isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+                # Every message and vector is stored; the index is derived, and the next search or job publishes it.
+                logger.warning("The vector index could not be published because the archive is in use: %s", exc)
+                return
             self._error = exc
-            self._discard_queued_batches_after_consumer_error()
+            self._discard_queued_batches()
 
-    def _discard_queued_batches_after_consumer_error(self) -> None:
-        """Discard pending batches so producers cannot block after consumer failure."""
+    def _discard_queued_batches(self) -> None:
+        """Discard pending batches, so that nothing more is processed and producers cannot block."""
         while True:
             try:
                 item = self._queue.get_nowait()
@@ -333,7 +364,8 @@ class _EmbedPipeline:
                 batch_chunk_ids=[] if self._email_db is not None else [_chunk_id(chunk) for chunk in chunks if _chunk_id(chunk)],
             )
             try:
-                self._pre_encode_chunks(chunks)
+                self._plan_stored_messages(emails, state)
+                self._pre_encode_chunks(chunks, state)
                 new_emails, dt_sqlite = self._persist_relational_batch(chunks, emails, state)
                 dt_entity, dt_analytics = self._persist_batch_metadata(new_emails)
                 dt_enrichment = self._persist_entity_enrichment(state.entity_enriched_emails)
@@ -345,25 +377,51 @@ class _EmbedPipeline:
                 raise
             self._apply_batch_maintenance()
 
-    def _pre_encode_chunks(self, chunks: list[EmailChunk]) -> None:
+    def _plan_stored_messages(self, emails: list[ParsedMessage], state: _BatchState) -> None:
+        """Find stored messages without complete vectors or without the requested image vectors.
+
+        Text chunks come from the stored text, not from the export: a stored body may be more complete.
+        """
+        if self._email_db is None or not callable(getattr(self._embedder, "get_ids_for_uids", None)):
+            return
+        from .stored_chunks import stored_text_chunks
+
+        stored = sorted(self._email_db.messages.stored_uids([email.uid for email in emails]))
+        ledger = self._email_db.ingest_ledger.ingest_states(stored)
+        unrecorded = [uid for uid in stored if uid not in ledger]
+        indexed = {chunk_id.split("__", 1)[0] for chunk_id in self._stored_chunk_ids(unrecorded)}
+        state.unrecorded_uids = set(unrecorded) - indexed
+        for uid in stored:
+            if uid in state.unrecorded_uids or ledger.get(uid, {}).get("vector_status", "completed") != "completed":
+                state.restored_chunks[uid] = stored_text_chunks(self._email_db, uid)
+        state.image_uids = {
+            email.uid
+            for email in emails
+            if email.uid in ledger
+            and getattr(email, "_ingest_image_requested", False)
+            and (email.uid in state.restored_chunks or ledger[email.uid]["image_status"] in {"", "not_requested"})
+        }
+
+    def _pre_encode_chunks(self, chunks: list[EmailChunk], state: _BatchState) -> None:
         """Encode chunks that will likely be stored before the write lock, so MCP writers are not blocked."""
         encode_chunks = getattr(self._embedder, "encode_chunks", None)
         if not callable(encode_chunks) or self._email_db is None:
             return
         uids = [_chunk_uid(chunk) for chunk in chunks]
         stored = self._email_db.messages.stored_uids(uids)
-        statuses = self._email_db.ingest_ledger.attachment_statuses([uid for uid in uids if uid in stored])
-        # Mirrors _is_batch_chunk; chunks the transaction then dedupes keep an unused vector, and misses encode in add_chunks.
+        ledger = self._email_db.ingest_ledger.ingest_states([uid for uid in uids if uid in stored])
+        enrichable = {
+            uid for uid in stored if ledger.get(uid, {}).get("attachment_status", "") in _ENRICHABLE_ATTACHMENT_STATUSES
+        }
+        # Chunks the transaction then dedupes keep an unused vector, and misses encode in add_chunks.
         encode_chunks(
             [
                 chunk
                 for chunk, uid in zip(chunks, uids, strict=True)
                 if isinstance(chunk, EmailChunk)
-                and (
-                    uid not in stored
-                    or (_is_attachment_chunk(chunk) and statuses.get(uid, "") in _ENRICHABLE_ATTACHMENT_STATUSES)
-                )
+                and (uid not in stored or self._is_batch_chunk(chunk, set(), enrichable, state.image_uids))
             ]
+            + [chunk for restored in state.restored_chunks.values() for chunk in restored]
         )
 
     def _persist_relational_batch(
@@ -381,19 +439,23 @@ class _EmbedPipeline:
         stored_emails = [email for email in emails if email.uid not in inserted_uids]
         attachment_uids = self._enrich_stored_attachments(stored_emails)
         state.entity_enriched_emails = self._entity_enrichment_candidates(stored_emails, attachment_uids)
-        ledger_uids = inserted_uids | attachment_uids
+        ledger_uids = inserted_uids | attachment_uids | state.unrecorded_uids
         state.inserted_ingest_rows = [row for row in state.ingest_rows if str(row.get("email_uid") or "") in ledger_uids]
         self._mark_batch_pending(state)
         first_by_uid: dict[str, ParsedMessage] = {}
         for email in emails:
             first_by_uid.setdefault(email.uid, email)
         new_emails = [email for uid, email in first_by_uid.items() if uid in inserted_uids]
-        state.new_chunks = [chunk for chunk in chunks if self._is_batch_chunk(chunk, inserted_uids, attachment_uids)]
-        state.batch_chunk_ids = [_chunk_id(chunk) for chunk in state.new_chunks if _chunk_id(chunk)]
+        state.new_chunks = [
+            chunk for chunk in chunks if self._is_batch_chunk(chunk, inserted_uids, attachment_uids, state.image_uids)
+        ]
+        state.new_chunks += self._restored_batch_chunks(state, attachment_uids)
+        self._reconcile_attachment_chunks(state, emails, attachment_uids)
+        state.batch_chunk_ids = self._removable_chunk_ids(state.new_chunks)
         self._log_deduplicated_batch(emails, chunks, new_emails, state.new_chunks)
         elapsed = time.monotonic() - started
         self.sqlite_seconds += elapsed
-        state.email_commit_pending = bool(state.inserted_ingest_rows)
+        state.email_commit_pending = _has_ledger_work(state)
         return new_emails, elapsed
 
     def _insert_emails_for_batch(
@@ -410,7 +472,7 @@ class _EmbedPipeline:
             len(emails),
             len(chunks),
         )
-        self._email_db.begin_immediate()
+        self._begin_batch_write()
         state.relational_transaction_open = True
         return self._email_db.messages.insert_emails_batch(
             emails,  # type: ignore[arg-type]
@@ -418,13 +480,70 @@ class _EmbedPipeline:
             commit=False,
         )
 
+    def _begin_batch_write(self) -> None:
+        """Take the write lock, retrying for a bounded time while another process writes to the archive."""
+        assert self._email_db is not None
+        deadline = self._clock() + _WRITE_LOCK_WAIT_SECONDS
+        waiting = False
+        while True:
+            try:
+                return self._email_db.begin_immediate()
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or self._clock() >= deadline:
+                    raise
+            if not waiting:
+                logger.warning("Another process is writing to the archive; waiting up to %.0f s.", _WRITE_LOCK_WAIT_SECONDS)
+                waiting = True
+            self._sleep(_WRITE_LOCK_RETRY_SECONDS)
+
     @staticmethod
-    def _is_batch_chunk(chunk: EmailChunk, inserted_uids: set[str], attachment_uids: set[str]) -> bool:
-        """Keep chunks of new emails and only attachment chunks of enriched stored emails."""
+    def _is_batch_chunk(chunk: EmailChunk, inserted_uids: set[str], attachment_uids: set[str], image_uids: set[str]) -> bool:
+        """Keep chunks of new emails and only attachment or image chunks of enriched stored emails."""
         chunk_uid = _chunk_uid(chunk)
         if chunk_uid in inserted_uids:
             return True
+        if chunk_uid in image_uids and "__img_" in _chunk_id(chunk):
+            return True
         return chunk_uid in attachment_uids and _is_attachment_chunk(chunk)
+
+    @staticmethod
+    def _restored_batch_chunks(state: _BatchState, attachment_uids: set[str]) -> list[EmailChunk]:
+        """Return the rebuilt text chunks; attachments extracted again in this run bring their own chunks."""
+        return [
+            chunk
+            for uid, chunks in state.restored_chunks.items()
+            for chunk in chunks
+            if uid not in attachment_uids or not _is_attachment_chunk(chunk)
+        ]
+
+    def _reconcile_attachment_chunks(self, state: _BatchState, emails: list[ParsedMessage], attachment_uids: set[str]) -> None:
+        """Match attachment chunks to the replaced attachment rows, which may keep text this run could not extract."""
+        if self._email_db is None or self._embedder is None or not attachment_uids:
+            return
+        from .attachments.processing import _attachments_safe_for_stale_cleanup
+        from .stored_chunks import stored_attachment_chunks
+
+        existing = {chunk_id for chunk_id in self._stored_chunk_ids(attachment_uids) if "__att_" in chunk_id}
+        stored_chunks = [chunk for uid in sorted(attachment_uids) for chunk in stored_attachment_chunks(self._email_db, uid)]
+        current = {_chunk_id(chunk) for chunk in state.new_chunks}
+        state.new_chunks += [chunk for chunk in stored_chunks if chunk.chunk_id not in existing | current]
+        current.update(chunk.chunk_id for chunk in stored_chunks)
+        unsafe_uids = {email.uid for email in emails if not _attachments_safe_for_stale_cleanup(email)}
+        obsolete = [chunk_id for chunk_id in sorted(existing - current) if chunk_id.split("__", 1)[0] not in unsafe_uids]
+        if obsolete:
+            self._embedder.collection.delete(ids=obsolete)
+            self._email_db.sparse.delete_sparse_by_chunk_ids(obsolete, commit=False)
+            self._embedder.forget_existing_ids(obsolete)
+
+    def _removable_chunk_ids(self, chunks: list[EmailChunk]) -> list[str]:
+        """Return the chunk ids this batch creates; ids stored earlier must survive a failed batch."""
+        existing = self._stored_chunk_ids({_chunk_uid(chunk) for chunk in chunks})
+        return [chunk_id for chunk in chunks if (chunk_id := _chunk_id(chunk)) and chunk_id not in existing]
+
+    def _stored_chunk_ids(self, uids: Collection[str]) -> set[str]:
+        """Return the chunk ids already stored for these messages; empty for an embedder without a vector store."""
+        lookup = getattr(self._embedder, "get_ids_for_uids", None)
+        return lookup(sorted(uids)) if uids and callable(lookup) else set()
 
     def _enrich_stored_attachments(self, stored_emails: list[ParsedMessage]) -> set[str]:
         """Persist re-extracted attachments for stored emails whose attachments were never extracted."""
@@ -438,13 +557,21 @@ class _EmbedPipeline:
         ]
         if not candidates:
             return set()
-        statuses = self._email_db.ingest_ledger.attachment_statuses([email.uid for email in candidates])
+        ledger = self._email_db.ingest_ledger.ingest_states([email.uid for email in candidates])
         enriched: set[str] = set()
         for email in candidates:
-            if statuses.get(email.uid, "") in _ENRICHABLE_ATTACHMENT_STATUSES:
+            enrichable = ledger.get(email.uid, {}).get("attachment_status", "") in _ENRICHABLE_ATTACHMENT_STATUSES
+            if enrichable and not self._would_lose_attachment_text(email):
                 self._email_db.messages.update_v7_metadata(email, commit=False)
                 enriched.add(email.uid)
         return enriched
+
+    def _would_lose_attachment_text(self, email: ParsedMessage) -> bool:
+        """Return whether this run extracted nothing from attachments whose stored rows already carry text."""
+        if getattr(email, "_ingest_attachment_chunk_count", 0) or getattr(email, "_ingest_image_chunk_count", 0):
+            return False
+        assert self._email_db is not None
+        return any(row.get("extracted_text") for row in self._email_db.attachments.attachments_for_email(email.uid))
 
     def _entity_enrichment_candidates(self, stored_emails: list[ParsedMessage], attachment_uids: set[str]) -> list[ParsedMessage]:
         """Select stored emails that lack entities from the active extractor or gained attachment text."""
@@ -518,11 +645,11 @@ class _EmbedPipeline:
 
         for email in emails:
             entity_text, _source = select_entity_text_from_email(email)
-            if not self._has_entity_surface(email) or not entity_text:
-                continue
-            entities = self._entity_extractor_fn(entity_text, email.sender_email)
+            has_text = self._has_entity_surface(email) and entity_text
+            entities = self._entity_extractor_fn(entity_text, email.sender_email) if has_text else []
             normalized_entities = [(entity.text, entity.entity_type, entity.normalized_form) for entity in entities]
             if not normalized_entities:
+                entities_repo.mark_without_entities(email.uid, self._entity_extractor_key)
                 continue
             insert_mentions(
                 email.uid,
@@ -582,11 +709,11 @@ class _EmbedPipeline:
 
     def _complete_relational_only_batch(self, state: _BatchState) -> None:
         """Commit batches that contain no vector chunks and mark them complete."""
-        if not state.inserted_ingest_rows or (self._embedder and state.new_chunks):
+        if not _has_ledger_work(state) or (self._embedder and state.new_chunks):
             self._commit_empty_transaction(state)
             return
         assert self._email_db is not None
-        self._email_db.ingest_ledger.mark_ingest_batch_completed(_completed_ingest_rows(state.inserted_ingest_rows), commit=False)
+        self._record_batch_completion(state)
         logger.debug(
             "Committing SQLite ingest transaction without vector write (run_id=%s, emails=%s)",
             self._ingestion_run_id,
@@ -595,6 +722,16 @@ class _EmbedPipeline:
         self._email_db.commit()
         state.relational_transaction_open = False
         state.email_commit_pending = False
+
+    def _record_batch_completion(self, state: _BatchState) -> None:
+        """Mark new, restored, and image-enriched messages complete inside the open transaction."""
+        assert self._email_db is not None
+        ledger = self._email_db.ingest_ledger
+        ledger.mark_ingest_batch_completed(_completed_ingest_rows(state.inserted_ingest_rows), commit=False)
+        if state.restored_chunks:
+            ledger.mark_vectors_completed(list(state.restored_chunks), commit=False)
+        if image_rows := _image_ingest_rows(state):
+            ledger.mark_images_completed(image_rows, commit=False)
 
     def _commit_empty_transaction(self, state: _BatchState) -> None:
         """Commit metadata-only work when no pending ingest rows exist."""
@@ -628,20 +765,15 @@ class _EmbedPipeline:
     def _add_chunk_group(self, chunk_group: list[EmailChunk]) -> int:
         """Submit one chunk group to the embedder and accumulate write counts."""
         assert self._embedder is not None
-        try:
-            return self._embedder.add_chunks(chunk_group, batch_size=self._batch_size, skip_existing_check=True)
-        except TypeError as exc:
-            if "skip_existing_check" not in str(exc):
-                raise
-            return self._embedder.add_chunks(chunk_group, batch_size=self._batch_size)
+        return self._embedder.add_chunks(chunk_group, batch_size=self._batch_size, skip_existing_check=True)
 
     def _complete_vector_batch(self, state: _BatchState) -> None:
         """Mark ingest state complete after all vector writes succeed."""
-        if self._email_db is None or not state.inserted_ingest_rows:
+        if self._email_db is None or not _has_ledger_work(state):
             return
-        completed_rows = _completed_ingest_rows(state.inserted_ingest_rows)
         if state.email_commit_pending:
-            self._email_db.ingest_ledger.mark_ingest_batch_completed(completed_rows, commit=True)
+            self._record_batch_completion(state)
+            self._email_db.commit()
             state.relational_transaction_open = False
         state.email_commit_pending = False
         checkpoint = getattr(self._embedder, "checkpoint", None)

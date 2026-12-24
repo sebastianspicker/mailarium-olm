@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+from collections import OrderedDict
 from typing import Any
 
 from mailarium.model.attachment_identity import (
     ATTACHMENT_TEXT_NORMALIZATION_VERSION,
-    DEFAULT_ATTACHMENT_OCR_LANG,
     ensure_attachment_identity,
     normalize_attachment_search_text,
 )
+from mailarium.model.attachment_profiles import TEXT_CUT_MARKER, dispatch_extension
 from mailarium.model.attachment_surfaces import build_attachment_surfaces, primary_surface_payload
 
 from ..context import IngestRuntime
-from .extract import attachment_format_profile, attachment_ocr_available_for, attachment_supports_ocr
+from .extract import attachment_format_profile, attachment_ocr_available_for, attachment_supports_ocr, ocr_language
 
 
 def _normalize_unprocessed_attachments(
@@ -35,7 +35,9 @@ def _normalize_unprocessed_attachments(
     for att_i, attachment in enumerate(attachments):
         if not isinstance(attachment, dict):
             continue
-        if str(attachment.get("extraction_state") or "").strip():
+        state = str(attachment.get("extraction_state") or "").strip()
+        # "content_recovered" is the parser's note that bytes exist; left over, no extraction ever used them.
+        if state and state != "content_recovered":
             continue
         filename = str(attachment.get("name") or f"attachment-{att_i}")
         attachment_id, content_sha256 = ensure_attachment_identity(attachment)
@@ -68,14 +70,24 @@ def _normalize_unprocessed_attachments(
         )
 
 
+def _has_payload_failure(row: Any) -> bool:
+    """Return whether the parser recorded that an attachment has no payload in the export."""
+    return (
+        isinstance(row, dict)
+        and row.get("extraction_state") in {"extraction_failed", "binary_only"}
+        and bool(row.get("failure_reason"))
+    )
+
+
 def _indexed_attachment_contents(email: Any) -> list[tuple[int, str, bytes]]:
     """Pair each extracted payload with its true position in ``email.attachments``.
 
     ``attachment_contents`` omits attachments without a payload, so its own position is not the attachment
-    index. Payloads match metadata rows by name in order, so duplicate names pair up first-to-first.
+    index. Payloads match metadata rows by name in order, so duplicate names pair up first-to-first. Rows that the
+    parser already marked as having no payload are left out.
     """
     attachments = getattr(email, "attachments", None) or []
-    used: set[int] = set()
+    used = {index for index, row in enumerate(attachments) if _has_payload_failure(row)}
     indexed: list[tuple[int, str, bytes]] = []
     unmatched = 0
     for filename, content in getattr(email, "attachment_contents", None) or []:
@@ -216,23 +228,71 @@ def _mailbox_attachment_locator(
     }
 
 
+_PAGE_MARKER_RE = re.compile(r"\[Page\s+(\d+)\]", re.IGNORECASE)
+_SHEET_MARKER_RE = re.compile(r"\[Sheet:\s*([^\]]+)\]", re.IGNORECASE)
+_MEMBER_MARKER_RE = re.compile(r"\[Member:\s*([^\]]+)\]", re.IGNORECASE)
+_CELL_RANGE_RE = re.compile(r"\b([A-Z]{1,4}\d{1,7}\s*:\s*[A-Z]{1,4}\d{1,7})\b", re.IGNORECASE)
+
+
 def _attachment_locator_details(extracted_text: str) -> dict[str, Any]:
-    """Build stable attachment locator fields from IDs, hashes, and indexes."""
+    """Name the first page, sheet, cell range, and archive member marked in the text, and the last page.
+
+    The page count stays empty when the text was cut, because the last marker is then not the last page.
+    """
     text = str(extracted_text or "")
-    pages = [int(match) for match in re.findall(r"\[Page\s+(\d+)\]", text, flags=re.IGNORECASE) if match.isdigit()]
+    pages = [int(match) for match in _PAGE_MARKER_RE.findall(text)]
     return {
         "page_number": min(pages) if pages else None,
-        "page_count": max(pages) if pages else None,
-        "sheet_name": _locator_match(r"\[Sheet:\s*([^\]]+)\]", text),
-        "cell_range": _locator_match(r"\b([A-Z]{1,4}\d{1,7}\s*:\s*[A-Z]{1,4}\d{1,7})\b", text).replace(" ", ""),
-        "archive_member_path": _locator_match(r"\[Member:\s*([^\]]+)\]", text),
+        "page_count": max(pages) if pages and TEXT_CUT_MARKER not in text else None,
+        "sheet_name": _first_marker(_SHEET_MARKER_RE, text),
+        "cell_range": _first_marker(_CELL_RANGE_RE, text).replace(" ", ""),
+        "archive_member_path": _first_marker(_MEMBER_MARKER_RE, text),
     }
 
 
-def _locator_match(pattern: str, text: str) -> str:
-    """Compare two locator mappings using their shared stable fields."""
-    match = re.search(pattern, text, flags=re.IGNORECASE)
+def _first_marker(pattern: re.Pattern[str], text: str) -> str:
+    """Return the value of the first marker in the text, or an empty string."""
+    match = pattern.search(text)
     return str(match.group(1) if match else "").strip()
+
+
+def _apply_chunk_locators(chunks: list[Any], text: str, locator: dict[str, Any]) -> None:
+    """Point each chunk's locator to the page, sheet, and archive member where the chunk starts."""
+    markers = {
+        name: [(match.start(), match.group(1).strip()) for match in pattern.finditer(text)]
+        for name, pattern in (
+            ("archive_member_path", _MEMBER_MARKER_RE),
+            ("page_number", _PAGE_MARKER_RE),
+            ("sheet_name", _SHEET_MARKER_RE),
+        )
+    }
+    if not any(markers.values()):
+        return
+    for chunk in chunks:
+        start, end = int(chunk.metadata["char_start"]), int(chunk.metadata["char_end"])
+        member_start, member = _marker_for_span(markers["archive_member_path"], start, end)
+        _page_start, page = _marker_for_span(markers["page_number"], start, end, after=member_start)
+        _sheet_start, sheet = _marker_for_span(markers["sheet_name"], start, end, after=member_start)
+        chunk_locator = locator | {
+            "page_number": int(page) if page else None,
+            "sheet_name": sheet,
+            "cell_range": _first_marker(_CELL_RANGE_RE, text[start:end]).replace(" ", ""),
+            "archive_member_path": member,
+        }
+        chunk.metadata["surface_locator_json"] = json.dumps(chunk_locator, ensure_ascii=False, sort_keys=True)
+
+
+def _marker_for_span(markers: list[tuple[int, str]], start: int, end: int, *, after: int = 0) -> tuple[int, str]:
+    """Return the last marker at or before *start*, else the first one inside the span.
+
+    Markers before *after* belong to an earlier archive member. An empty span lies in the normalized search text
+    behind the extracted text, whose positions are unknown.
+    """
+    if start >= end:
+        return 0, ""
+    usable = [marker for marker in markers if after <= marker[0] < end]
+    before = [marker for marker in usable if marker[0] <= start]
+    return before[-1] if before else next(iter(usable), (0, ""))
 
 
 def _is_locator_rich(locator: dict[str, Any]) -> bool:
@@ -306,7 +366,7 @@ def _textless_attachment_state_with_ocr(
     support_level = str(profile.get("support_level") or "")
     if support_level == "unsupported":
         return "unsupported", str(profile.get("degrade_reason") or "unsupported_format")
-    return "binary_only", str(profile.get("degrade_reason") or "no_text_extracted")
+    return "binary_only", "no_text_extracted"
 
 
 def _attachment_surface(runtime: IngestRuntime, email: Any, att_index: int) -> dict[str, Any]:
@@ -342,6 +402,7 @@ def _image_chunk_metadata(
     att_index: int,
     identity: tuple[str, str],
     surface: dict[str, Any],
+    text_found: bool,
 ) -> dict[str, Any]:
     """Build locator and extraction metadata for an image embedding chunk."""
     locator = surface.get("locator") if isinstance(surface.get("locator"), dict) else {}
@@ -358,7 +419,7 @@ def _image_chunk_metadata(
         "extraction_state": "image_embedding_only",
         "evidence_strength": "weak_reference",
         "ocr_used": "False",
-        "failure_reason": "no_text_extracted",
+        "failure_reason": "" if text_found else "no_text_extracted",
         "source_scope": "attachment_text",
         "segment_ordinal": str(att_index),
         "surface_id": str(surface.get("surface_id") or ""),
@@ -368,55 +429,75 @@ def _image_chunk_metadata(
     }
 
 
-def _process_image_attachment(
+def _image_embedding(runtime: IngestRuntime, filename: str, content: bytes, mime_type: str) -> list[float] | None:
+    """Embed a supported image when image embedding is enabled."""
+    if not (runtime.image_embedder and runtime.image_matcher and runtime.embedder and runtime.image_matcher(filename, mime_type)):
+        return None
+    # The embedder recognizes images by name, so an image known by MIME type only gets its extension here.
+    name = filename if runtime.image_matcher(filename) else f"{filename}{dispatch_extension(filename, mime_type)}"
+    return runtime.image_embedder(name, content) or None
+
+
+def _queue_image_chunk(
     runtime: IngestRuntime,
     email: Any,
     email_dict: dict[str, Any],
     att_index: int,
     filename: str,
-    content: bytes,
     identity: tuple[str, str],
-) -> int | None:
-    """Embed supported images and record weak-reference evidence when text is unavailable."""
-    if not (runtime.image_embedder and runtime.image_matcher and runtime.image_matcher(filename)):
-        return None
+    surface: dict[str, Any],
+    embedding: list[float],
+    text_found: bool,
+) -> None:
+    """Queue the image vector of an attachment next to any text chunks."""
     from mailarium.model.chunks import EmailChunk
 
-    embedding = runtime.image_embedder(filename, content)
-    _set_attachment_evidence(
-        email,
-        att_index=att_index,
-        extraction_state="image_embedding_only",
-        evidence_strength="weak_reference",
-        ocr_used=False,
-        failure_reason="no_text_extracted_ocr_not_available",
-        text_locator=_mailbox_attachment_locator(
-            email_uid=email.uid,
-            att_index=att_index,
-            filename=filename,
-            extraction_state="image_embedding_only",
-            attachment_id=identity[0],
-            content_sha256=identity[1],
-        ),
-        attachment_id=identity[0],
-        content_sha256=identity[1],
-        locator_version=2,
-    )
-    surface = _attachment_surface(runtime, email, att_index)
-    if not embedding or not runtime.embedder:
-        return 0
     runtime.pending_chunks.append(
         EmailChunk(
             uid=email.uid,
             chunk_id=f"{email.uid}__img_{att_index}",
             text=f"[Image attachment: {filename}]",
-            metadata=_image_chunk_metadata(email, email_dict, filename, att_index, identity, surface),
+            metadata=_image_chunk_metadata(email, email_dict, filename, att_index, identity, surface, text_found),
             embedding=embedding,
         )
     )
     runtime.counters.chunks += 1
     runtime.counters.image_embeddings += 1
-    return 1
+
+
+type _ExtractionResult = tuple[str | None, str | None, bool]
+
+
+class _ExtractionCache:
+    """Remember the extraction results of recent payloads, bounded by entries and by total characters."""
+
+    def __init__(self, max_entries: int = 1000, max_chars: int = 5_000_000) -> None:
+        self.max_entries = max_entries
+        self.max_chars = max_chars
+        self._results: OrderedDict[tuple[str, str], _ExtractionResult] = OrderedDict()
+        self._chars = 0
+
+    def get(self, key: tuple[str, str]) -> _ExtractionResult | None:
+        """Return a stored result and mark it as recently used."""
+        if key in self._results:
+            self._results.move_to_end(key)
+        return self._results.get(key)
+
+    def put(self, key: tuple[str, str], result: _ExtractionResult) -> None:
+        """Store a result under a new key and drop the least recently used ones beyond the limits."""
+        self._results[key] = result
+        self._chars += len(result[0] or "")
+        while len(self._results) > self.max_entries or self._chars > self.max_chars:
+            _key, (text, _reason, _ocr_used) = self._results.popitem(last=False)
+            self._chars -= len(text or "")
+
+
+def _extraction_cache(runtime: Any) -> _ExtractionCache:
+    """Return the cache that belongs to one ingest or reprocessing run."""
+    cache = getattr(runtime, "_extraction_cache", None)
+    if cache is None:
+        cache = runtime._extraction_cache = _ExtractionCache()
+    return cache
 
 
 def _extract_attachment_text(
@@ -424,12 +505,25 @@ def _extract_attachment_text(
     filename: str,
     content: bytes,
     mime_type: str,
-) -> tuple[str | None, str | None, bool]:
-    """Run text extraction and return normalized text plus extraction metadata."""
+    content_sha256: str = "",
+) -> _ExtractionResult:
+    """Return text, failure reason, and OCR use, extracting identical content only once per run."""
+    cache = _extraction_cache(runtime)
+    key = (content_sha256, dispatch_extension(filename, mime_type))
+    result = cache.get(key) if content_sha256 else None
+    if result is None:
+        result = _run_attachment_extractors(runtime, filename, content, mime_type)
+        if content_sha256:
+            cache.put(key, result)
+    return result
+
+
+def _run_attachment_extractors(runtime: IngestRuntime, filename: str, content: bytes, mime_type: str) -> _ExtractionResult:
+    """Run text extraction, then OCR when it found nothing."""
     text, failure_reason = runtime.attachment_extractor(filename, content, mime_type=mime_type)
     ocr_used = False
     if not text and runtime.attachment_ocr_extractor:
-        ocr_text = runtime.attachment_ocr_extractor(filename, content)
+        ocr_text = runtime.attachment_ocr_extractor(filename, content, mime_type=mime_type)
         if ocr_text:
             text, ocr_used = ocr_text, True
     return text, failure_reason, ocr_used
@@ -474,8 +568,6 @@ def _set_extracted_attachment_text_evidence(
 ) -> str:
     """Persist extracted text and its provenance on an attachment, then return normalized text."""
     normalized = normalize_attachment_search_text(text)
-    ocr_lang = str(os.environ.get("ATTACHMENT_OCR_LANG", DEFAULT_ATTACHMENT_OCR_LANG) or "").strip()
-    ocr_lang = ocr_lang or DEFAULT_ATTACHMENT_OCR_LANG
     _set_attachment_evidence(
         email,
         att_index=att_index,
@@ -483,7 +575,7 @@ def _set_extracted_attachment_text_evidence(
         evidence_strength="strong_text",
         ocr_used=ocr_used,
         ocr_engine="tesseract" if ocr_used else "",
-        ocr_lang=ocr_lang if ocr_used else "",
+        ocr_lang=ocr_language() if ocr_used else "",
         failure_reason=None,
         text_preview=_attachment_text_preview(text),
         extracted_text=text,
@@ -533,7 +625,7 @@ def _chunk_attachment_text(
 ) -> list[Any]:
     """Split extracted attachment text and attach parent provenance metadata."""
     locator = surface.get("locator") if isinstance(surface.get("locator"), dict) else {}
-    return runtime.dependencies.chunk_attachment(
+    chunks = runtime.dependencies.chunk_attachment(
         email_uid=email.uid,
         filename=filename,
         text=text,
@@ -552,6 +644,8 @@ def _chunk_attachment_text(
         surface_locator=locator,
         surface_ocr_confidence=float(surface.get("ocr_confidence") or 0.0),
     )
+    _apply_chunk_locators(chunks, text, locator or {})
+    return chunks
 
 
 def _persist_attachment_failure(
@@ -562,7 +656,8 @@ def _persist_attachment_failure(
     mime_type: str,
     identity: tuple[str, str],
     extraction_reason: str | None,
-) -> None:
+    image_embedded: bool,
+) -> dict[str, Any]:
     """Persist attachment failure while preserving the invariants of email ingestion."""
     if extraction_reason:
         state, reason = "extraction_failed", extraction_reason
@@ -573,6 +668,8 @@ def _persist_attachment_failure(
             ocr_attempted=bool(runtime.attachment_ocr_extractor),
             ocr_available=attachment_ocr_available_for(filename, mime_type=mime_type),
         )
+    if image_embedded:
+        state = "image_embedding_only"
     _set_attachment_evidence(
         email,
         att_index=att_index,
@@ -592,7 +689,9 @@ def _persist_attachment_failure(
         content_sha256=identity[1],
         locator_version=2,
     )
-    _attachment_surface(runtime, email, att_index)
+    surface = _attachment_surface(runtime, email, att_index)
+    if image_embedded:
+        return surface
     profile = attachment_format_profile(
         filename=filename,
         mime_type=mime_type,
@@ -603,6 +702,7 @@ def _persist_attachment_failure(
     )
     key = str(profile.get("format_id") or filename.rsplit(".", 1)[-1].lower() or "unknown")
     runtime.format_failures[key] = runtime.format_failures.get(key, 0) + 1
+    return surface
 
 
 def _process_attachment(
@@ -613,59 +713,28 @@ def _process_attachment(
     filename: str,
     content: bytes,
 ) -> tuple[int, int]:
-    """Route image or text extraction and queue the resulting attachment chunks."""
+    """Embed images, extract text, record the outcome, and queue the resulting attachment chunks."""
     attachments = getattr(email, "attachments", None) or []
     metadata = attachments[att_index] if 0 <= att_index < len(attachments) else {}
     mime_type = str((metadata or {}).get("mime_type") or "")
     identity = ensure_attachment_identity(metadata, content_bytes=content)
     _record_attachment_identity(runtime, identity[1])
-    image_count = _process_image_attachment(
-        runtime,
-        email,
-        email_dict,
-        att_index,
-        filename,
-        content,
-        identity,
-    )
-    if image_count is not None:
-        return 0, image_count
-    text, extraction_reason, ocr_used = _extract_attachment_text(runtime, filename, content, mime_type)
-    if not text:
-        _persist_attachment_failure(
-            runtime,
-            email,
-            att_index,
-            filename,
-            mime_type,
-            identity,
-            extraction_reason,
+    embedding = _image_embedding(runtime, filename, content, mime_type)
+    text, extraction_reason, ocr_used = _extract_attachment_text(runtime, filename, content, mime_type, identity[1])
+    chunks: list[Any] = []
+    if text:
+        normalized, state, surface = _persist_attachment_text(runtime, email, att_index, filename, identity, text, ocr_used)
+        chunks = _chunk_attachment_text(
+            runtime, email, email_dict, att_index, filename, identity, text, normalized, state, ocr_used, surface
         )
-        return 0, 0
-    normalized, state, surface = _persist_attachment_text(
-        runtime,
-        email,
-        att_index,
-        filename,
-        identity,
-        text,
-        ocr_used,
-    )
-    chunks = _chunk_attachment_text(
-        runtime,
-        email,
-        email_dict,
-        att_index,
-        filename,
-        identity,
-        text,
-        normalized,
-        state,
-        ocr_used,
-        surface,
-    )
+    else:
+        surface = _persist_attachment_failure(
+            runtime, email, att_index, filename, mime_type, identity, extraction_reason, embedding is not None
+        )
     runtime.counters.chunks += len(chunks)
     runtime.counters.attachment_chunks += len(chunks)
     if runtime.embedder:
         runtime.pending_chunks.extend(chunks)
-    return len(chunks), 0
+    if embedding is not None:
+        _queue_image_chunk(runtime, email, email_dict, att_index, filename, identity, surface, embedding, bool(text))
+    return len(chunks), int(embedding is not None)

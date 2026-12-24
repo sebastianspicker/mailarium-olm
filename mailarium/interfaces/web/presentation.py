@@ -54,7 +54,7 @@ def build_active_filter_labels(filters: Mapping[str, Any]) -> list[str]:
 
 
 def sort_search_results(results: Iterable[Any], sort_by: str) -> list[Any]:
-    """Sort search results by the specified criterion."""
+    """Sort search results by the specified criterion; relevance is the order the search engine ranked them in."""
     items = list(results)
     if sort_by == "date_desc":
         return sorted(items, key=_date_key, reverse=True)
@@ -62,7 +62,16 @@ def sort_search_results(results: Iterable[Any], sort_by: str) -> list[Any]:
         return sorted(items, key=_date_key)
     if sort_by == "sender_asc":
         return sorted(items, key=_sender_key)
-    return sorted(items, key=lambda item: float(getattr(item, "score", 0.0)), reverse=True)
+    return items
+
+
+def single_line_markup(markup: str) -> str:
+    """Encode line breaks so stored text stays inside its HTML block.
+
+    ``st.markdown`` ends an HTML block at a blank line and parses the rest as Markdown, which would
+    load images named in mail text.
+    """
+    return markup.replace("\r\n", "&#10;").replace("\r", "&#10;").replace("\n", "&#10;")
 
 
 def build_filter_chip_html(labels: list[str]) -> str:
@@ -106,7 +115,8 @@ def build_csv_export(results: list[Any]) -> str:
                 "sender": csv_safe_cell(meta.get("sender_name") or meta.get("sender_email", "")),
                 "subject": csv_safe_cell(meta.get("subject", "")),
                 "folder": csv_safe_cell(meta.get("folder", "")),
-                "score": f"{result.score:.2f}",
+                # A keyword-only hit has no measured similarity, only a placeholder.
+                "score": "" if getattr(result, "score_calibration", "") == "synthetic" else f"{result.score:.2f}",
                 "text_preview": csv_safe_cell(text[:300]),
             }
         )
@@ -178,7 +188,7 @@ def build_register_table_html(rows: Sequence[Mapping[str, Any]], columns: Mappin
         f"<th scope='col'{' class=is-num' if key in numeric_keys else ''}>{escape(label)}</th>" for key, label in columns.items()
     )
     body = "".join("<tr>" + "".join(cell(key, row.get(key)) for key in columns) + "</tr>" for row in rows)
-    return (
+    return single_line_markup(
         "<div class='register-table-wrap'><table class='register-table'>"
         f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>"
     )

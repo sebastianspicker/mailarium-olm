@@ -42,9 +42,12 @@ The navigation destinations are:
 - The primary task navigation follows Search, Inspect, Evidence, and Export.
   Overview, People, Connections, Mailbox, runtime paths, and theme selection
   remain available under Sources & tools.
+- Without a database at the configured path, the application shows the empty
+  state with that path and creates nothing.
 - Quoted history in a stored body (lines beginning with `>`) is set apart from
   the authored text.
-- The Evidence page lists saved findings as a ledger and hands its filters to
+- The Evidence page lists saved findings as a ledger, newest first in pages of
+  100, and hands its filters to
   Export, which previews the exact selection before preparing a report.
 - Inspect places candidate messages beside the full canonical source;
   provenance and downloads expand below it.

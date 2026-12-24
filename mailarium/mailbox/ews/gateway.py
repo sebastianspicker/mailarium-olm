@@ -13,12 +13,15 @@ from xml.sax.saxutils import escape
 
 from defusedxml import ElementTree
 
-from .errors import EWSDraftCorrelatedError, EWSFaultError, EWSHTTPError, EWSValidationError
+from mailarium.model.rfc2822 import parse_int
+
+from .errors import ITEM_CODES, EWSDraftCorrelatedError, EWSFaultError, EWSHTTPError, EWSValidationError
 from .paging import IndexedPage
 from .transport import EWSTransport
 
 _M = "http://schemas.microsoft.com/exchange/services/2006/messages"
 _T = "http://schemas.microsoft.com/exchange/services/2006/types"
+_E = "http://schemas.microsoft.com/exchange/services/2006/errors"
 _NS = {"m": _M, "t": _T}
 _NUMERIC_CHARACTER_REFERENCE = re.compile(rb"&#(?:(?P<decimal>[0-9]+)|[xX](?P<hexadecimal>[0-9A-Fa-f]+));")
 # These mail-message types can occur in physical IPF.Note folders. Other item
@@ -33,7 +36,7 @@ _MAIL_ITEM_TYPES = frozenset(
         "MeetingCancellation",
     }
 )
-_NON_MAIL_FOLDER_IDS = frozenset({"calendar", "contacts", "tasks"})
+NON_MAIL_FOLDER_IDS = frozenset({"calendar", "contacts", "tasks"})
 _DISTINGUISHED_FOLDER_IDS = frozenset(
     {
         "archivemsgfolderroot",
@@ -51,18 +54,38 @@ _DISTINGUISHED_FOLDER_IDS = frozenset(
         "tasks",
     }
 )
+_ATTACHMENT_FIELDS = ("message:InternetMessageId", "item:Attachments")
+_MESSAGE_FIELDS = (
+    "item:Subject",
+    "item:Body",
+    "message:From",
+    "message:ToRecipients",
+    "message:CcRecipients",
+    "message:BccRecipients",
+    "message:InternetMessageId",
+    "message:IsRead",
+    "item:DateTimeReceived",
+    "item:ConversationId",
+    "item:Categories",
+    "item:Importance",
+    "item:Attachments",
+)
 _MAX_FOLDER_DISCOVERY_PAGES = 100
 _MAX_DISCOVERED_FOLDER_NODES = 10_000
 
 
 @dataclass(frozen=True)
 class EWSItem:
-    """Represent the supported EWS message fields returned by mailbox reads."""
+    """Represent the supported EWS message fields returned by mailbox reads.
+
+    ``unavailable_code`` is set when Exchange could not deliver this one item; no other field is filled then.
+    """
 
     item_id: str
     change_key: str | None
     subject: str
     sender: str | None = None
+    sender_name: str = ""
     body_text: str | None = None
     received_at: str | None = None
     internet_message_id: str | None = None
@@ -74,6 +97,7 @@ class EWSItem:
     is_read: bool = True
     conversation_id: str | None = None
     attachments: tuple[EWSAttachment, ...] = ()
+    unavailable_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,11 +124,6 @@ class EWSOperationResult:
 
     operation: str
     items: tuple[EWSItemRef, ...] = ()
-
-    @property
-    def item_ids(self) -> tuple[str, ...]:
-        """Return only the item identifiers from the mutation result."""
-        return tuple(item.item_id for item in self.items)
 
 
 @dataclass(frozen=True)
@@ -204,25 +223,24 @@ class EWSGateway:
                 raise EWSFaultError("MalformedResponse", "EWS FindFolder returned an empty partial page")
             page = IndexedPage(offset=_next_folder_page_offset(root_folder, page.offset), size=page.size)
 
-    def get_items(self, item_ids: Iterable[EWSItemRef]) -> tuple[EWSItem, ...]:
-        """Fetch complete supported message fields for the supplied EWS item references."""
+    def get_items(self, item_ids: Iterable[EWSItemRef], *, attachments_only: bool = False) -> tuple[EWSItem, ...]:
+        """Fetch supported message fields; an item Exchange cannot deliver comes back with its ``unavailable_code``.
+
+        ``attachments_only`` leaves out bodies and envelopes for callers that just match Message-IDs.
+        """
         identifiers = tuple(item_ids)
         if not identifiers:
             raise EWSValidationError("at least one item is required")
+        fields = _ATTACHMENT_FIELDS if attachments_only else _MESSAGE_FIELDS
         body = (
-            "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType>"
-            '<t:AdditionalProperties><t:FieldURI FieldURI="item:Subject"/><t:FieldURI FieldURI="item:Body"/>'
-            '<t:FieldURI FieldURI="message:From"/><t:FieldURI FieldURI="message:ToRecipients"/>'
-            '<t:FieldURI FieldURI="message:CcRecipients"/><t:FieldURI FieldURI="message:BccRecipients"/>'
-            '<t:FieldURI FieldURI="message:InternetMessageId"/><t:FieldURI FieldURI="message:IsRead"/>'
-            '<t:FieldURI FieldURI="item:DateTimeReceived"/><t:FieldURI FieldURI="item:ConversationId"/>'
-            '<t:FieldURI FieldURI="item:Categories"/><t:FieldURI FieldURI="item:Importance"/>'
-            '<t:FieldURI FieldURI="item:Attachments"/></t:AdditionalProperties></m:ItemShape><m:ItemIds>'
+            "<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Text</t:BodyType><t:AdditionalProperties>"
+            + "".join(f'<t:FieldURI FieldURI="{field}"/>' for field in fields)
+            + "</t:AdditionalProperties></m:ItemShape><m:ItemIds>"
             + "".join(_item_ref(item.item_id, item.change_key) for item in identifiers)
             + "</m:ItemIds></m:GetItem>"
         )
-        root = self._execute("GetItem", body)
-        return tuple(_parse_item(node) for node in _mail_item_nodes(root))
+        _root, messages, http_status = self._request("GetItem", body)
+        return _requested_items(messages, identifiers, http_status)
 
     def update_item(
         self,
@@ -252,7 +270,7 @@ class EWSGateway:
         if not updates:
             raise EWSValidationError("at least one supported item field is required")
         body = (
-            '<m:UpdateItem ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly">'
+            '<m:UpdateItem SuppressReadReceipts="true" ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly">'
             "<m:ItemChanges><t:ItemChange>"
             f"{_item_id(item_id, change_key)}<t:Updates>{updates}</t:Updates>"
             "</t:ItemChange></m:ItemChanges></m:UpdateItem>"
@@ -270,7 +288,8 @@ class EWSGateway:
     def delete_to_deleted_items(self, item_id: str, change_key: str) -> EWSOperationResult:
         """Move one EWS item into Deleted Items using its change key."""
         body = (
-            f'<m:DeleteItem DeleteType="MoveToDeletedItems"><m:ItemIds>{_item_id(item_id, change_key)}</m:ItemIds></m:DeleteItem>'
+            '<m:DeleteItem SuppressReadReceipts="true" DeleteType="MoveToDeletedItems">'
+            f"<m:ItemIds>{_item_id(item_id, change_key)}</m:ItemIds></m:DeleteItem>"
         )
         return self._mutation("DeleteItem", body)
 
@@ -313,7 +332,9 @@ class EWSGateway:
         try:
             return self._mutation("SendItem", body)
         except Exception as exc:
-            raise EWSDraftCorrelatedError("SendItem failed after the draft was correlated with its proposal") from exc
+            raise EWSDraftCorrelatedError(
+                "SendItem failed after the draft was correlated with its proposal", change_key=change_key
+            ) from exc
 
     def sync_folder_items(
         self,
@@ -336,21 +357,26 @@ class EWSGateway:
         changes = root.find(".//m:Changes", _NS)
         if changes is None:
             raise EWSFaultError("MalformedResponse", "missing EWS sync changes")
+        watermark_after = root.findtext(".//m:SyncState", default="", namespaces=_NS)
+        last_page = root.findtext(".//m:IncludesLastItemInRange", default="", namespaces=_NS).casefold()
+        # Guessing either value could declare a partial page complete, and a full refresh would then hide the rest.
+        if not watermark_after or last_page not in {"true", "false"}:
+            raise EWSFaultError("MalformedResponse", "missing EWS sync state or continuation marker")
         created, updated, deleted, skipped = _parse_sync_changes(
-            changes, skip_non_mail=folder_id.casefold() not in _NON_MAIL_FOLDER_IDS
+            changes, skip_non_mail=folder_id.casefold() not in NON_MAIL_FOLDER_IDS
         )
         return EWSSyncDelta(
             created=created,
             updated=updated,
             deleted=deleted,
             skipped_count=skipped,
-            watermark=root.findtext(".//m:SyncState", default=None, namespaces=_NS),
-            has_more=root.findtext(".//m:IncludesLastItemInRange", default="true", namespaces=_NS).casefold() != "true",
+            watermark=watermark_after,
+            has_more=last_page != "true",
             raw_change_count=len(changes),
         )
 
     def get_attachment(self, attachment_id: str, *, max_content_bytes: int = 1_000_000) -> EWSAttachment:
-        """Fetch one file attachment while enforcing a decoded-content size limit."""
+        """Fetch one file attachment within a decoded-content size limit; ``content`` is None when Exchange sent none."""
         if max_content_bytes < 1:
             raise EWSValidationError("max_content_bytes must be positive")
         body = (
@@ -362,18 +388,19 @@ class EWSGateway:
         node = root.find(".//t:FileAttachment", _NS)
         if node is None:
             raise EWSFaultError("MalformedResponse", "missing EWS attachment")
+        encoded = node.findtext("t:Content", default=None, namespaces=_NS)
         try:
-            content = b64decode(node.findtext("t:Content", default="", namespaces=_NS), validate=True)
+            content = b64decode(encoded, validate=True) if encoded is not None else None
         except Base64Error as exc:
             raise EWSFaultError("MalformedResponse", "invalid EWS attachment content") from exc
-        if len(content) > max_content_bytes:
+        if content is not None and len(content) > max_content_bytes:
             raise EWSValidationError("EWS attachment exceeds content limit")
         identifier = node.find("t:AttachmentId", _NS)
         return EWSAttachment(
             attachment_id=identifier.get("Id", attachment_id) if identifier is not None else attachment_id,
             name=node.findtext("t:Name", default=None, namespaces=_NS),
             content_type=node.findtext("t:ContentType", default=None, namespaces=_NS),
-            size=len(content),
+            size=len(content or b""),
             is_inline=node.findtext("t:IsInline", default="false", namespaces=_NS).casefold() == "true",
             content=content,
         )
@@ -392,7 +419,16 @@ class EWSGateway:
         root = self._execute(operation, body)
         return EWSOperationResult(operation=operation, items=_refs(root.findall(".//t:ItemId", _NS)))
 
-    def _execute(self, operation: str, body: str):
+    def _execute(self, operation: str, body: str) -> Element:
+        root, messages, http_status = self._request(operation, body)
+        code = _response_code(messages[0])
+        if code != "NoError":
+            detail = root.findtext(".//m:ResponseMessages/*/m:MessageText", default="EWS operation failed", namespaces=_NS)
+            raise EWSFaultError(code, detail, http_status=http_status)
+        return root
+
+    def _request(self, operation: str, body: str) -> tuple[Element, list[Element], int | None]:
+        """Post one operation; return the response, its messages (at least one, unchecked) and any HTTP error status."""
         envelope = (
             '<?xml version="1.0" encoding="utf-8"?>'
             '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -419,19 +455,40 @@ class EWSGateway:
                 "SOAPFault",
                 fault.findtext("faultstring", default="EWS SOAP fault"),
                 http_status=http_status,
+                fault_code=fault.findtext(f".//{{{_E}}}ResponseCode", default="") or "",
             )
-        message = root.find(".//m:ResponseMessages/*", _NS)
-        if message is None:
+        messages = root.findall(".//m:ResponseMessages/*", _NS)
+        if not messages:
             raise EWSFaultError(
                 "MalformedResponse",
                 "missing EWS response message",
                 http_status=http_status,
             )
-        code = message.findtext("m:ResponseCode", default="ErrorUnknown", namespaces=_NS)
-        if message.get("ResponseClass") != "Success" or code != "NoError":
-            detail = message.findtext("m:MessageText", default="EWS operation failed", namespaces=_NS)
-            raise EWSFaultError(code, detail, http_status=http_status)
-        return root
+        return root, messages, http_status
+
+
+def _response_code(message: Element) -> str:
+    """Return ``NoError`` only for a complete success; anything unclear is a malformed response."""
+    code = message.findtext("m:ResponseCode", default="MalformedResponse", namespaces=_NS)
+    return "MalformedResponse" if code == "NoError" and message.get("ResponseClass") != "Success" else code
+
+
+def _requested_items(messages: list[Element], refs: tuple[EWSItemRef, ...], http_status: int | None) -> tuple[EWSItem, ...]:
+    """Read GetItem results one by one, so that a single unreadable item does not hide the others."""
+    codes = [_response_code(message) for message in messages]
+    items: list[EWSItem] = []
+    for index, (message, code) in enumerate(zip(messages, codes, strict=True)):
+        nodes = _mail_item_nodes(message) if code == "NoError" else ()
+        if nodes:
+            items.extend(_parse_item(node) for node in nodes)
+            continue
+        # An internal error points at the item only when the same request delivered others.
+        blames_item = code in ITEM_CODES or code == "NoError" or (code == "ErrorInternalServerError" and "NoError" in codes)
+        if not blames_item or http_status is not None or len(messages) != len(refs):
+            raise EWSFaultError(code, "EWS GetItem failed", http_status=http_status)
+        reason = "UnsupportedItemType" if code == "NoError" else code
+        items.append(EWSItem(refs[index].item_id, refs[index].change_key, subject="", unavailable_code=reason))
+    return tuple(items)
 
 
 def _refs(nodes: Iterable[Element]) -> tuple[EWSItemRef, ...]:
@@ -598,6 +655,7 @@ def _parse_item(node) -> EWSItem:
         change_key=identifier.get("ChangeKey"),
         subject=node.findtext("t:Subject", default="", namespaces=_NS),
         sender=node.findtext("t:From/t:Mailbox/t:EmailAddress", default=None, namespaces=_NS),
+        sender_name=node.findtext("t:From/t:Mailbox/t:Name", default="", namespaces=_NS),
         body_text=node.findtext("t:Body", default=None, namespaces=_NS),
         received_at=node.findtext("t:DateTimeReceived", default=None, namespaces=_NS),
         # OLM stores Message-IDs without angle brackets; matching that keeps cross-source UIDs identical.
@@ -632,7 +690,7 @@ def _parse_attachment_metadata(node) -> EWSAttachment:
         attachment_id=identifier.get("Id", "") if identifier is not None else "",
         name=node.findtext("t:Name", default=None, namespaces=_NS),
         content_type=node.findtext("t:ContentType", default=None, namespaces=_NS),
-        size=int(node.findtext("t:Size", default="0", namespaces=_NS) or 0),
+        size=max(parse_int(node.findtext("t:Size", default="0", namespaces=_NS)), 0),
         is_inline=node.findtext("t:IsInline", default="false", namespaces=_NS).casefold() == "true",
         attachment_type=attachment_type,
     )

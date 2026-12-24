@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from mailarium.retrieval.scan_session import filter_seen
+from mailarium.retrieval.scan_session import search_unseen
 
 from .lanes import _lane_expansion_terms, _segment_search_results
 
@@ -24,25 +24,6 @@ class LaneDiagnosticsInput:
     expansion_terms: list[str]
     debug: dict[str, Any]
     segment_diag: dict[str, Any]
-
-
-def _apply_filter_seen(scan_id: str | None, results: list[Any]) -> tuple[list[Any], dict[str, Any] | None]:
-    """Apply scan session filtering to results.
-
-    Filters out results that have already been seen in a previous scan session.
-    If no scan_id is provided, returns the results unchanged.
-
-    Args:
-        scan_id: Optional identifier for the scan session.
-        results: List of search results to filter.
-
-    Returns:
-        A tuple of (filtered_results, scan_meta) where scan_meta contains
-        metadata about the filtering operation, or None if no filtering was done.
-    """
-    if scan_id:
-        return filter_seen(scan_id, results)
-    return results, None
 
 
 def _build_lane_diagnostics_item(context: LaneDiagnosticsInput) -> dict[str, Any]:
@@ -69,6 +50,8 @@ def _build_lane_diagnostics_item(context: LaneDiagnosticsInput) -> dict[str, Any
         "search_top_k": context.lane_search_top_k,
         "expansion_terms": context.expansion_terms,
     }
+    if context.debug.get("results_may_be_incomplete"):
+        item["results_may_be_incomplete"] = True
     item.update(context.segment_diag)
     return item
 
@@ -124,15 +107,15 @@ def _lane_runtime_results(
         A tuple of (raw_lane_results, lane_results, segment_results,
         diagnostics, expansion_terms, lane_scan_meta).
     """
-    lane_results = retriever.search_filtered(
-        **_lane_search_kwargs(
-            search_kwargs,
-            lane_query=lane_query,
-            lane_search_top_k=lane_search_top_k,
+    raw_lane_results: list[Any] = []
+
+    def search(limit: int) -> list[Any]:
+        raw_lane_results[:] = retriever.search_filtered(
+            **_lane_search_kwargs(search_kwargs, lane_query=lane_query, lane_search_top_k=limit)
         )
-    )
-    raw_lane_results = list(lane_results)
-    lane_results, lane_scan_meta = _apply_filter_seen(scan_id, lane_results)
+        return raw_lane_results
+
+    lane_results, lane_scan_meta = search_unseen(scan_id, lane_search_top_k, search)
     debug = dict(getattr(retriever, "last_search_debug", getattr(retriever, "_last_search_debug", None)) or {})
     executed_query = str(debug.get("executed_query") or lane_query)
     expansion_terms = _lane_expansion_terms(
@@ -146,6 +129,7 @@ def _lane_runtime_results(
         lane_query=lane_query,
         lane_id=lane_id,
         limit=max(4, min(bank_limit, lane_search_top_k // 2 or 4)),
+        search_kwargs=search_kwargs,
         scan_id=scan_id,
     )
     diagnostics = _build_lane_diagnostics_item(

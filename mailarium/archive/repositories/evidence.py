@@ -10,13 +10,13 @@ from typing import Any, ClassVar
 from ..locking import ArchiveRepository, archive_repository
 from ..session import ArchiveSession
 from ..sql import validate_column_update_pairs as _validate_column_update_pairs
-from .custody import CustodyRepository, compute_content_hash
+from .custody import CustodyRepository
 from .evidence_queries import evidence_categories as _evidence_categories
+from .evidence_queries import evidence_content_hash, quote_verification_state_for_evidence
 from .evidence_queries import evidence_stats as _evidence_stats
 from .evidence_queries import evidence_timeline as _evidence_timeline
 from .evidence_queries import get_evidence as _get_evidence
 from .evidence_queries import list_evidence as _list_evidence
-from .evidence_queries import quote_verification_state_for_evidence
 from .evidence_queries import search_evidence as _search_evidence
 from .evidence_queries import verify_evidence_quotes as _verify_evidence_quotes
 
@@ -122,12 +122,12 @@ class EvidenceRepository(ArchiveRepository):
         """Add an evidence item linked to an email.
 
         Auto-populates sender/date/recipients/subject from the email record.
-        Runs quote verification immediately against the best available stored body text.
+        Checks the quote immediately against the stored subject and body text, or the attachment it was taken from.
 
         Args:
             email_uid: UID of the source email (must exist).
             category: User-defined evidence category (e.g. fact, decision, contradiction).
-            key_quote: Exact quote from the email body.
+            key_quote: Exact quote from the email's subject or body text.
             summary: Brief description of why this is evidence.
             relevance: 1-5 rating (1=tangential, 5=critical).
             notes: Optional analyst notes.
@@ -147,15 +147,7 @@ class EvidenceRepository(ArchiveRepository):
 
         # Validate email exists and fetch metadata
         email_row = self.conn.execute(
-            """SELECT sender_name, sender_email, date, subject,
-                      forensic_body_text, body_text, raw_body_text,
-                      (SELECT GROUP_CONCAT(COALESCE(a.extracted_text, a.text_preview, ''), '\n')
-                         FROM attachments a
-                        WHERE a.email_uid = emails.uid) AS attachment_text,
-                      (SELECT GROUP_CONCAT(ms.text, '\n')
-                         FROM message_segments ms
-                        WHERE ms.email_uid = emails.uid) AS segment_text
-               FROM emails WHERE uid = ?""",
+            "SELECT sender_name, sender_email, date, subject FROM emails WHERE uid = ?",
             (email_uid,),
         ).fetchone()
         if not email_row:
@@ -168,7 +160,7 @@ class EvidenceRepository(ArchiveRepository):
         ).fetchall()
         recipients = ", ".join(f"{r['display_name']} <{r['address']}>" if r["display_name"] else r["address"] for r in recip_rows)
 
-        # Verify quote against the richest stored body sources for the email.
+        # Verify the quote against the stored texts of the email.
         verification = quote_verification_state_for_evidence(
             self.conn,
             email_uid=email_uid,
@@ -178,7 +170,7 @@ class EvidenceRepository(ArchiveRepository):
         )
         verified = 1 if verification.get("state") == "exact_verified" else 0
 
-        content_hash = compute_content_hash(f"{email_uid}|{category}|{key_quote}")
+        content_hash = evidence_content_hash(email_uid, category, key_quote)
 
         new_id = self._insert_evidence_item(
             (
@@ -233,6 +225,8 @@ class EvidenceRepository(ArchiveRepository):
         email_uid: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        newest_first: bool = False,
+        by_relevance: bool = False,
     ) -> dict:
         """List evidence items with optional filters.
 
@@ -246,6 +240,8 @@ class EvidenceRepository(ArchiveRepository):
             email_uid=email_uid,
             limit=limit,
             offset=offset,
+            newest_first=newest_first,
+            by_relevance=by_relevance,
         )
 
     def get_evidence(self, evidence_id: int) -> dict | None:
@@ -274,8 +270,10 @@ class EvidenceRepository(ArchiveRepository):
         ).fetchone()
         if not existing:
             return False
-        old_values = {k: existing[k] for k in updates}
         updates, new_hash = self._prepare_evidence_updates(existing, updates)
+        old_values = {k: existing[k] for k in updates if k != "content_hash"}
+        if all(existing[k] == value for k, value in updates.items()):
+            return True  # nothing changed, so there is nothing to record
         return self._execute_evidence_update(evidence_id, updates, old_values, new_hash, allowed)
 
     def remove_evidence(self, evidence_id: int) -> bool:
@@ -316,21 +314,44 @@ class EvidenceRepository(ArchiveRepository):
         return cur.rowcount > 0
 
     def verify_evidence_quotes(self) -> dict:
-        """Verify all evidence quotes against actual email body text.
+        """Check all evidence quotes against the subject or body text, or the attachment, they were taken from.
 
-        For each evidence item, checks if key_quote appears (case-insensitive)
-        in the linked email's richest stored body sources. Updates the verified column.
+        Also recomputes the stored content hashes; a mismatch means that the message, category or quote of an item was
+        changed without this repository. Updates the verified flags and logs one custody event with every count and
+        changed flag, in one transaction.
 
         Returns:
-            {"verified": int, "failed": int, "failures": [{"evidence_id": ..., "key_quote_preview": ..., "email_uid": ...}, ...]}
+            {"verified": int, "failed": int, "near_exact": int, "orphaned": int, "total": int,
+             "changed": [{"evidence_id": int, "old": 0 | 1, "new": 0 | 1}, ...],
+             "hash_mismatches": [evidence_id, ...], "hash_missing": [evidence_id, ...],
+             "failures": [{"evidence_id": ..., "key_quote_preview": ..., "email_uid": ..., "reason": str}, ...]}
         """
-        result = _verify_evidence_quotes(self.conn)
-        self._custody.log_custody_event(
-            "verify",
-            target_type="evidence",
-            details={"verified": result.get("verified"), "failed": result.get("failed")},
-        )
+        try:
+            result = _verify_evidence_quotes(self.conn)
+            self._custody.log_custody_event(
+                "verify",
+                target_type="evidence",
+                details={key: value for key, value in result.items() if key != "failures"},
+                commit=False,
+            )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return result
+
+    def recheck_message(self, email_uid: str, *, trigger: str = "mailbox_refresh") -> None:
+        """Check one message's evidence again after its text changed and log the outcome; the caller commits."""
+        result = _verify_evidence_quotes(self.conn, email_uid=email_uid)
+        if result["total"]:
+            details = {key: value for key, value in result.items() if key != "failures"}
+            self._custody.log_custody_event(
+                "verify",
+                target_type="email",
+                target_id=email_uid,
+                details={"trigger": trigger, **details},
+                commit=False,
+            )
 
     def evidence_stats(
         self,
@@ -358,6 +379,9 @@ class EvidenceRepository(ArchiveRepository):
         category: str | None = None,
         min_relevance: int | None = None,
         limit: int = 50,
+        offset: int = 0,
+        newest_first: bool = False,
+        by_relevance: bool = False,
     ) -> dict:
         """Search evidence items by text across key_quote, summary, and notes.
 
@@ -370,6 +394,9 @@ class EvidenceRepository(ArchiveRepository):
             category=category,
             min_relevance=min_relevance,
             limit=limit,
+            offset=offset,
+            newest_first=newest_first,
+            by_relevance=by_relevance,
         )
 
     def evidence_timeline(
@@ -492,6 +519,9 @@ class EvidenceRepository(ArchiveRepository):
             if len(category) > 80:
                 raise ValueError("Evidence category must not exceed 80 characters")
             updates["category"] = category
+        for field in ("key_quote", "summary"):
+            if field in updates and not str(updates[field]).strip():
+                raise ValueError(f"Evidence {field} must not be empty")
         if "key_quote" in updates:
             verification = quote_verification_state_for_evidence(
                 self.conn,
@@ -503,7 +533,7 @@ class EvidenceRepository(ArchiveRepository):
             updates["verified"] = int(verification.get("state") == "exact_verified")
         category = updates.get("category", existing["category"])
         key_quote = updates.get("key_quote", existing["key_quote"])
-        content_hash = compute_content_hash(f"{existing['email_uid']}|{category}|{key_quote}")
+        content_hash = evidence_content_hash(existing["email_uid"], category, key_quote)
         updates["content_hash"] = content_hash
         return updates, content_hash
 

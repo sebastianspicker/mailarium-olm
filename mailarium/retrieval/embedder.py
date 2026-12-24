@@ -13,6 +13,7 @@ from mailarium.model.chunks import EmailChunk
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 from mailarium.archive.vectors import (
+    get_stored_chunk_ids,
     get_vector_collection,
     get_vector_ids_for_uids,
     iter_vector_ids,
@@ -204,6 +205,14 @@ class EmailEmbedder:
                 self._existing_ids_cache.update(iter_vector_ids(self.image_collection))
         return self._existing_ids_cache
 
+    def _stored_among(self, chunk_ids: list[str]) -> set[str]:
+        """Return the known IDs, asking the archive only about these chunks unless all IDs are loaded already."""
+        if self._existing_ids_cache is not None:
+            return self._existing_ids_cache
+        if self._sparse_db is None:
+            raise RuntimeError("EmailEmbedder is closed")
+        return get_stored_chunk_ids(self._sparse_db, chunk_ids)
+
     def get_ids_for_uids(self, uids: Sequence[str]) -> set[str]:
         """Return stored chunk IDs only for the selected canonical email UIDs."""
         database = self._sparse_db
@@ -289,7 +298,7 @@ class EmailEmbedder:
         if not chunks:
             return 0
 
-        existing = set() if skip_existing_check else self.get_existing_ids(refresh=False)
+        existing = set() if skip_existing_check else self._stored_among([chunk.chunk_id for chunk in chunks])
         new_chunks = _new_chunks(chunks, existing, skip_existing_check)
 
         if not new_chunks:
@@ -379,8 +388,8 @@ class EmailEmbedder:
                 result.sparse,
             )
 
-        existing = self.get_existing_ids(refresh=False)
-        existing.update(ids)
+        if self._existing_ids_cache is not None:
+            self._existing_ids_cache.update(ids)
         self._touch_collection_revision()
         return len(chunks)
 

@@ -6,8 +6,9 @@ import logging
 from typing import Any
 
 from ..models.analysis import EmailAdminInput
+from ..runtime_state import ArchiveUnavailableError
 from .search import invalidate_mcp_singletons
-from .utils import ToolDepsProto, json_error, json_response
+from .utils import ToolDepsProto, json_error, json_response, run_exclusive_job
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,10 @@ async def email_diagnostics(deps: ToolDepsProto) -> str:
     def _run() -> str:
         from mailarium.platform.settings import get_settings, resolve_runtime_summary
 
-        retriever = deps.get_retriever()
+        try:
+            retriever = deps.get_retriever()
+        except ArchiveUnavailableError:
+            retriever = None  # the runtime settings are still worth reporting
         settings = get_settings()
         db = deps.get_archive_database()
         info: dict = resolve_runtime_summary(settings)
@@ -66,7 +70,7 @@ async def email_diagnostics(deps: ToolDepsProto) -> str:
                 info.update(db.diagnostics.content_diagnostics())
                 info["qa_readiness"] = db.diagnostics.qa_readiness_summary()
         try:
-            sparse_idx = retriever.sparse_index
+            sparse_idx = getattr(retriever, "sparse_index", None)
             if sparse_idx:
                 info["sparse_index_built"] = sparse_idx.is_built
         except Exception:
@@ -91,7 +95,7 @@ async def email_reingest_bodies(deps: ToolDepsProto, olm_path: str, force: bool 
         except Exception as exc:
             return json_error(f"Body reingestion failed: {type(exc).__name__}")
 
-    return await deps.offload(_run)
+    return await run_exclusive_job(deps, _run)
 
 
 async def email_reembed(deps: ToolDepsProto, batch_size: int = 100) -> str:
@@ -108,7 +112,7 @@ async def email_reembed(deps: ToolDepsProto, batch_size: int = 100) -> str:
         except Exception as exc:
             return json_error(f"Re-embedding failed: {type(exc).__name__}")
 
-    return await deps.offload(_run)
+    return await run_exclusive_job(deps, _run)
 
 
 async def email_reingest_metadata(deps: ToolDepsProto, olm_path: str) -> str:
@@ -126,7 +130,7 @@ async def email_reingest_metadata(deps: ToolDepsProto, olm_path: str) -> str:
         except Exception as exc:
             return json_error(f"Metadata reingestion failed: {type(exc).__name__}")
 
-    return await deps.offload(_run)
+    return await run_exclusive_job(deps, _run)
 
 
 async def email_reingest_analytics(deps: ToolDepsProto) -> str:
@@ -142,7 +146,7 @@ async def email_reingest_analytics(deps: ToolDepsProto) -> str:
         except Exception as exc:
             return json_error(f"Analytics reingestion failed: {type(exc).__name__}")
 
-    return await deps.offload(_run)
+    return await run_exclusive_job(deps, _run)
 
 
 def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
@@ -150,7 +154,7 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
 
     @mcp_instance.tool(
         name="email_admin",
-        annotations=deps.idempotent_write_annotations("Admin & Diagnostics"),
+        annotations=deps.destructive_write_annotations("Admin & Diagnostics"),
     )
     async def email_admin(params: EmailAdminInput) -> str:
         """Admin and diagnostic operations in one tool.

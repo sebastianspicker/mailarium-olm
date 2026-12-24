@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 
+from lxml import etree
 from lxml import html as lxml_html
 
-from .body_boundaries import _line_spans, strip_signature
+from .body_boundaries import (
+    _line_spans,
+    find_wrote_line,
+    forward_boundary,
+    is_device_footer,
+    is_interleaved_reply,
+    strip_signature,
+)
+from .body_normalization import split_reply_header_tail
 from .email_quote_parsing import (
     FORWARD_SEPARATOR_LABELS as _FORWARD_SEPARATOR_LABELS,
 )
 from .email_quote_parsing import (
-    WROTE_MARKERS as _WROTE_MARKERS,
-)
-from .email_quote_parsing import (
     is_forward_separator as _is_forward_separator_line,
 )
-from .email_quote_parsing import (
-    is_wrote_line as _is_wrote_line_value,
-)
-from .html_text import clean_text, html_to_text, looks_like_html, strip_legal_disclaimer_tail
+from .html_text import clean_text, html_to_text, is_indent, looks_like_html, strip_legal_disclaimer_tail
 
 _HEADER_LABELS = frozenset(
     {
@@ -53,16 +57,6 @@ def _find_forward_separator(text: str) -> tuple[int, int, str] | None:
     """Locate the first localized forwarded-message separator and its offsets."""
     for start, end, line in _line_spans(text):
         if _is_forward_separator_line(line, min_dash_count=2, labels=_FORWARD_SEPARATOR_LABELS):
-            return start, end, line
-    return None
-
-
-def _find_wrote_line(text: str) -> tuple[int, int, str] | None:
-    """Locate the first localized reply-attribution line and its offsets."""
-    spans = list(_line_spans(text))
-    for index, (start, end, line) in enumerate(spans):
-        next_line = spans[index + 1][2] if index + 1 < len(spans) else ""
-        if _is_wrote_line_value(line, markers=_WROTE_MARKERS, next_line=next_line):
             return start, end, line
     return None
 
@@ -178,9 +172,17 @@ def _split_signature(text: str) -> tuple[str, str]:
         the email signature block.
 
     """
+    boundary = forward_boundary(text)
+    if boundary is not None:
+        core, signature = _split_signature(text[:boundary])
+        if not signature:
+            return text, ""
+        return f"{core}\n\n{text[boundary:]}".lstrip(), signature
     stripped, had_signature = strip_signature(text)
     if not had_signature:
         return text, ""
+    if not text.startswith(stripped):  # device footers removed from between kept lines
+        return stripped, "\n".join(line for line in text.splitlines() if is_device_footer(line))
     tail = text[len(stripped) :].lstrip("\n")
     tail_lines = tail.splitlines()
     if tail_lines and tail_lines[0].strip() == "--":
@@ -293,6 +295,14 @@ def _append_quote_segments(segments: list[ConversationSegment], text: str, sourc
     """
     current_depth: int | None = None
     current_lines: list[str] = []
+    # Unmarked lines between or after quotes are answers; without that pattern they are unmarked history.
+    unmarked_type = "authored_body" if is_interleaved_reply(text.splitlines()) else "forwarded_message"
+
+    unmarked_lines: list[str] = []
+
+    def flush_unmarked() -> None:
+        _append_segment(segments, unmarked_type, 0, "\n".join(unmarked_lines), source_surface, {"kind": "body-line"})
+        unmarked_lines.clear()
 
     def flush() -> None:
         nonlocal current_depth, current_lines
@@ -306,12 +316,15 @@ def _append_quote_segments(segments: list[ConversationSegment], text: str, sourc
         line = raw_line.rstrip()
         if not line.strip():
             flush()
+            if unmarked_lines:
+                unmarked_lines.append("")
             continue
         parsed_quote = _parse_quote_line(line.lstrip())
         if parsed_quote is None:
             flush()
-            _append_segment(segments, "forwarded_message", 0, line, source_surface, {"kind": "body-line"})
+            unmarked_lines.append(line)
             continue
+        flush_unmarked()
         depth, content = parsed_quote
         if current_depth == depth:
             current_lines.append(content)
@@ -320,46 +333,25 @@ def _append_quote_segments(segments: list[ConversationSegment], text: str, sourc
         current_depth = depth
         current_lines = [content] if content else []
     flush()
+    flush_unmarked()
 
 
-def _tag_name(node: object) -> str:
-    """Get the lowercase tag name from an lxml node.
-
-    Args:
-        node: An lxml HTML node object.
-
-    Returns:
-        The lowercase tag name, or empty string if not available.
-
-    """
-    tag = getattr(node, "tag", "")
-    return tag.lower() if isinstance(tag, str) else ""
-
-
-def _node_text_without_nested_quotes(node) -> str:
-    """Extract text from an lxml node excluding nested blockquote content.
+def _render_node_without_nested_quotes(node) -> str:
+    """Render a blockquote's own visible text, leaving nested blockquotes to their own segments.
 
     Args:
         node: An lxml HTML node object.
 
     Returns:
-        The text content of the node with blockquote content excluded,
-        cleaned and joined with newlines.
+        The rendered text of the node with blockquote content excluded.
 
     """
-    parts: list[str] = []
-    if node.text:
-        parts.append(node.text)
-    for child in node:
-        if _tag_name(child) == "blockquote":
-            if child.tail:
-                parts.append(child.tail)
-            continue
-        if _tag_name(child):
-            parts.append(child.text_content())
-        if child.tail:
-            parts.append(child.tail)
-    return clean_text("\n".join(parts))
+    own = deepcopy(node)
+    own.tag = "div"
+    own.tail = None
+    for nested in own.xpath(".//blockquote"):
+        nested.drop_tree()
+    return clean_text(html_to_text(lxml_html.tostring(own, encoding="unicode"), strip_quoted=False))
 
 
 def _append_html_quote_segments(segments: list[ConversationSegment], node, depth: int, source_surface: str) -> None:
@@ -372,11 +364,18 @@ def _append_html_quote_segments(segments: list[ConversationSegment], node, depth
         source_surface: The source identifier for the segments.
 
     """
-    own_text = _node_text_without_nested_quotes(node)
+    own_text = _render_node_without_nested_quotes(node)
     _append_segment(segments, "quoted_reply", depth, own_text, source_surface, {"kind": "html-blockquote"})
-    for child in node:
-        if _tag_name(child) == "blockquote":
-            _append_html_quote_segments(segments, child, depth + 1, source_surface)
+    level = node.xpath("count(ancestor-or-self::blockquote)")
+    for child in node.xpath(".//blockquote[count(ancestor::blockquote) = $level]", level=level):
+        _append_html_quote_segments(segments, child, depth + 1, source_surface)
+
+
+def _unwrap_indents(root) -> None:
+    """Turn blockquotes that only indent the sender's own text into plain blocks."""
+    for node in root.xpath(".//blockquote"):
+        if is_indent(node.get("style") or ""):
+            node.tag = "div"
 
 
 def _extract_html_blockquote_segments(body_html: str) -> list[ConversationSegment]:
@@ -398,16 +397,18 @@ def _extract_html_blockquote_segments(body_html: str) -> list[ConversationSegmen
     try:
         root = lxml_html.fragment_fromstring(body_html, create_parent="div")
         authored_root = lxml_html.fragment_fromstring(body_html, create_parent="div")
-    except ValueError, lxml_html.ParserError:
+        _unwrap_indents(root)
+        _unwrap_indents(authored_root)
+        segments: list[ConversationSegment] = []
+        for node in root.xpath(".//blockquote[not(ancestor::blockquote)]"):
+            _append_html_quote_segments(segments, node, 1, "body_html")
+        for node in authored_root.xpath(".//blockquote"):
+            node.drop_tree()  # raises ValueError for text next to it that XML cannot hold, such as control characters
+    except ValueError, etree.ParserError:
         return []
 
-    segments: list[ConversationSegment] = []
-    for node in root.xpath(".//blockquote[not(ancestor::blockquote)]"):
-        _append_html_quote_segments(segments, node, 1, "body_html")
-
-    for node in authored_root.xpath(".//blockquote"):
-        node.drop_tree()
-    authored = clean_text(authored_root.text_content())
+    authored, history = split_reply_header_tail(clean_text(html_to_text(lxml_html.tostring(authored_root, encoding="unicode"))))
+    _append_history_segments(segments, history, "body_html")
     if authored:
         segments.insert(
             0,
@@ -434,6 +435,53 @@ def _extract_html_blockquote_segments(body_html: str) -> list[ConversationSegmen
     return segments
 
 
+def _append_history_segments(segments: list[ConversationSegment], history: str, source_surface: str) -> None:
+    """Append the header block and the text of an earlier message that is quoted without marks."""
+    first, _, below = history.partition("\n")
+    if first and not _is_header_line(first.strip()):
+        _append_segment(segments, "system_separator", 0, first, source_surface, {"kind": "reply-separator"})
+        history = below
+    header_block, remainder = _consume_header_block(history)
+    _append_segment(segments, "header_block", 0, header_block, source_surface, {"kind": "reply-header"})
+    if remainder.startswith(">"):
+        _append_quote_segments(segments, remainder, source_surface)
+    else:
+        _append_segment(segments, "forwarded_message", 0, remainder, source_surface, {"kind": "reply-history"})
+
+
+def _append_body_segments(segments: list[ConversationSegment], core: str, source_surface: str) -> None:
+    """Split a body at whichever mark of an earlier message comes first."""
+    before_header, history = split_reply_header_tail(core)
+    forward_match = _find_forward_separator(core)
+    wrote_match = find_wrote_line(core)
+    header_start = core.index(history, len(before_header)) if history else len(core)
+    first_mark = min(match[0] for match in (forward_match, wrote_match, (len(core),)) if match)
+    if header_start < first_mark:
+        _append_segment(segments, "authored_body", 0, before_header, source_surface, {"kind": "lead"})
+        _append_history_segments(segments, history, source_surface)
+    elif forward_match and forward_match[0] == first_mark:
+        forward_start, forward_end, forward_line = forward_match
+        _append_segment(segments, "authored_body", 0, core[:forward_start], source_surface, {"kind": "lead"})
+        _append_segment(segments, "system_separator", 0, forward_line, source_surface, {"kind": "forward-separator"})
+        header_block, remainder = _consume_header_block(core[forward_end:].lstrip())
+        _append_segment(segments, "header_block", 0, header_block, source_surface, {"kind": "forward-header"})
+        if remainder.startswith(">") and is_interleaved_reply(remainder.splitlines()):
+            _append_quote_segments(segments, remainder, source_surface)
+        else:
+            _append_segment(segments, "forwarded_message", 0, remainder, source_surface, {"kind": "forward-body"})
+    elif wrote_match:
+        wrote_start, wrote_end = wrote_match
+        _append_segment(segments, "authored_body", 0, core[:wrote_start], source_surface, {"kind": "lead"})
+        _append_segment(segments, "header_block", 0, core[wrote_start:wrote_end], source_surface, {"kind": "reply-header"})
+        _append_quote_segments(segments, core[wrote_end:].lstrip(), source_surface)
+    else:
+        lines = core.splitlines()
+        first_quote = next((i for i, line in enumerate(lines) if _parse_quote_line(line.lstrip()) is not None), len(lines))
+        kind = "lead" if first_quote < len(lines) else "body"
+        _append_segment(segments, "authored_body", 0, "\n".join(lines[:first_quote]), source_surface, {"kind": kind})
+        _append_quote_segments(segments, "\n".join(lines[first_quote:]), source_surface)
+
+
 def _extract_text_segments(core: str, source_surface: str) -> list[ConversationSegment]:
     """Extract segments from a non-empty visible text surface."""
     core, signature, legal_footer = _split_signature_and_footer(core)
@@ -441,44 +489,7 @@ def _extract_text_segments(core: str, source_surface: str) -> list[ConversationS
     segments: list[ConversationSegment] = []
 
     if core:
-        forward_match = _find_forward_separator(core)
-        if forward_match:
-            forward_start, forward_end, forward_line = forward_match
-            _append_segment(segments, "authored_body", 0, core[:forward_start], source_surface, {"kind": "lead"})
-            _append_segment(
-                segments,
-                "system_separator",
-                0,
-                forward_line,
-                source_surface,
-                {"kind": "forward-separator"},
-            )
-            after = core[forward_end:].lstrip()
-            header_block, remainder = _consume_header_block(after)
-            _append_segment(segments, "header_block", 0, header_block, source_surface, {"kind": "forward-header"})
-            _append_segment(segments, "forwarded_message", 0, remainder, source_surface, {"kind": "forward-body"})
-        else:
-            wrote_match = _find_wrote_line(core)
-            if wrote_match:
-                wrote_start, wrote_end, wrote_line = wrote_match
-                _append_segment(segments, "authored_body", 0, core[:wrote_start], source_surface, {"kind": "lead"})
-                _append_segment(segments, "header_block", 0, wrote_line, source_surface, {"kind": "reply-header"})
-                _append_quote_segments(segments, core[wrote_end:].lstrip(), source_surface)
-            else:
-                lines = core.splitlines()
-                first_quote_idx = next((i for i, line in enumerate(lines) if _parse_quote_line(line.lstrip()) is not None), None)
-                if first_quote_idx is None:
-                    _append_segment(segments, "authored_body", 0, core, source_surface, {"kind": "body"})
-                else:
-                    _append_segment(
-                        segments,
-                        "authored_body",
-                        0,
-                        "\n".join(lines[:first_quote_idx]),
-                        source_surface,
-                        {"kind": "lead"},
-                    )
-                    _append_quote_segments(segments, "\n".join(lines[first_quote_idx:]), source_surface)
+        _append_body_segments(segments, core, source_surface)
 
     _append_segment(segments, "signature", 0, signature, source_surface, {"kind": "signature"})
     _append_segment(segments, "legal_footer", 0, legal_footer, source_surface, {"kind": "legal-footer"})

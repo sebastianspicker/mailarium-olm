@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 
 from mailarium.model import Message
-from mailarium.model.thread_inference import InferredThreadMatch, infer_parent_candidate
-
-_ADDR_RE = re.compile(r"^(.*?)\s*<([^>]+)>$")
+from mailarium.model.thread_inference import (
+    InferredThreadMatch,
+    earliest_parent_date,
+    infer_parent_candidate,
+    is_ineligible_for_inference,
+)
 
 
 def parse_address(raw: str) -> tuple[str, str]:
@@ -27,9 +29,10 @@ def parse_address(raw: str) -> tuple[str, str]:
     raw = raw.strip()
     if not raw:
         return ("", "")
-    match = _ADDR_RE.match(raw)
-    if match:
-        return (match.group(1).strip().strip('"'), match.group(2).strip())
+    if raw.endswith(">"):
+        name, bracket, address = raw[:-1].rpartition("<")
+        if bracket and address and ">" not in address:
+            return (name.strip().strip('"'), address.strip())
     if "@" in raw:
         return ("", raw)
     return (raw, "")
@@ -172,6 +175,8 @@ def candidate_email_from_row(row: sqlite3.Row) -> Message:
         in_reply_to=_row_text(row, "in_reply_to"),
         references=_row_json_list(row, "references_json"),
         thread_topic=_row_text(row, "thread_topic"),
+        inferred_thread_id=_row_text(row, "inferred_thread_id"),
+        canonical_uid_override=_row_text(row, "uid"),
     )
 
 
@@ -217,7 +222,7 @@ def persist_inferred_match(cur: sqlite3.Cursor, email_uid: str, match) -> None:
 
 def _candidate_parent_rows(cur: sqlite3.Cursor, email: Message) -> list[sqlite3.Row]:
     """Find likely parent messages using conversation and reply identifiers."""
-    manageres = ["uid != ?"]
+    conditions = ["uid != ?"]
     params: list[object] = [email.uid]
 
     conversation_id = getattr(email, "conversation_id", "") or ""
@@ -234,22 +239,29 @@ def _candidate_parent_rows(cur: sqlite3.Cursor, email: Message) -> list[sqlite3.
         parent_filters.append("base_subject = ?")
         params.append(base_subject)
     if parent_filters:
-        manageres.append(f"({' OR '.join(parent_filters)})")
+        conditions.append(f"({' OR '.join(parent_filters)})")
 
     email_date = getattr(email, "date", "") or ""
     if email_date:
-        manageres.append("(date = '' OR date < ?)")
+        conditions.append("(date = '' OR date < ?)")
         params.append(email_date)
+
+    # Older parents never score. Applied after the limit, so that it cannot let other rows into the 200 candidates.
+    window = ""
+    if earliest := earliest_parent_date(email):
+        window = "AND NOT (date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*' AND date < ?)"
+        params.append(earliest)
 
     # Scoring reads only a 120-char snippet of clean_body; a stored plain-text prefix avoids re-parsing large HTML.
     query = f"""SELECT uid, message_id, subject, sender_name, sender_email, date,
                        substr(body_text, 1, 2000) AS body_text, '' AS body_html, folder,
                        has_attachments, conversation_id, in_reply_to, references_json, thread_topic,
-                       to_identities_json, cc_identities_json, bcc_identities_json
+                       to_identities_json, cc_identities_json, bcc_identities_json, inferred_thread_id
                 FROM emails
-                WHERE {" AND ".join(manageres)}
-                ORDER BY date DESC
-                LIMIT 200"""
+                WHERE uid IN (
+                    SELECT uid FROM emails WHERE {" AND ".join(conditions)} ORDER BY date DESC LIMIT 200
+                ) {window}
+                ORDER BY date DESC"""
     return cur.execute(query, params).fetchall()
 
 
@@ -271,7 +283,7 @@ def infer_and_persist_match(cur: sqlite3.Cursor, email: Message) -> tuple[str, s
     if header_match is not None:
         return (header_match.parent_uid, header_match.thread_id, header_match.reason, header_match.confidence)
     inferred_parent_uid = getattr(email, "inferred_parent_uid", "") or ""
-    if inferred_parent_uid:
+    if inferred_parent_uid or is_ineligible_for_inference(email):
         return None
     candidates = [candidate_email_from_row(row) for row in _candidate_parent_rows(cur, email)]
     match = infer_parent_candidate(email, candidates)
@@ -475,9 +487,9 @@ def edge_row(sender: str, recipient: str, date: str) -> tuple[str, str, str, str
         date: The date string for first/last contact.
 
     Returns:
-        A tuple of (sender, recipient, first_date, last_date).
+        A tuple of (sender, recipient, first_date, last_date), addresses in lower case.
     """
-    return (sender, recipient, date, date)
+    return (sender.lower(), recipient.lower(), date, date)
 
 
 def upsert_contact(cur: sqlite3.Cursor, email_address: str, display_name: str, date: str, role: str) -> None:

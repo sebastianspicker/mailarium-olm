@@ -110,8 +110,8 @@ def _compact_email_for_deep_context(email: dict[str, Any]) -> dict[str, Any]:
 
 
 def _estimated_json_chars(payload: dict[str, Any]) -> int:
-    """Estimate compact UTF-8 JSON character size for response-budget decisions."""
-    return len(json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")))
+    """Measure the compact JSON as it will be sent, for response-budget decisions."""
+    return len(json.dumps(payload, default=str, separators=(",", ":")))
 
 
 def _trim_text(value: Any, max_chars: int) -> str:
@@ -140,6 +140,7 @@ def _compact_deep_context_payload(payload: dict[str, Any], *, budget: int) -> di
     _compact_evidence_payload(compacted.get("evidence"))
     if _estimated_json_chars(compacted) <= budget:
         return compacted
+    omitted: list[str] = []
     if isinstance(email, dict):
         trimmed_email = {
             key: email.get(key)
@@ -151,24 +152,67 @@ def _compact_deep_context_payload(payload: dict[str, Any], *, budget: int) -> di
                 "date",
                 "body_text",
                 "body_total_chars",
+                "body_offset",
+                "next_body_offset",
+                "body_hint",
                 "body_render_mode",
                 "body_render_source",
                 "weak_message",
+                "conversation_id",
+                "has_attachments",
+                "attachment_count",
             )
             if key in email
         }
         compacted["email"] = trimmed_email
+        omitted.extend(f"email.{key}" for key, value in email.items() if key not in trimmed_email and value)
     for optional_key in ("conversation_debug", "sender", "evidence", "thread"):
         if _estimated_json_chars(compacted) <= budget:
             break
-        compacted.pop(optional_key, None)
+        if compacted.pop(optional_key, None) is not None:
+            omitted.append(optional_key)
+    if omitted:
+        compacted["omitted_sections"] = omitted
     return compacted
 
 
 def _compact_email_body_metadata(email: Any) -> None:
     """Compact email body metadata to keep bounded tool responses useful."""
     if isinstance(email, dict) and (body_text := str(email.get("body_text") or "")):
-        email["body_total_chars"] = len(body_text)
+        email.setdefault("body_total_chars", len(body_text))
+
+
+def _set_body_page(email: dict[str, Any], body: str, start: int, end: int) -> None:
+    """Put ``body[start:end]`` on the email and say where the next page begins."""
+    email["body_text"] = body[start:end]
+    for key in ("body_offset", "next_body_offset", "body_hint"):
+        email.pop(key, None)
+    if start or end < len(body):
+        email["body_offset"] = start
+        email["body_total_chars"] = len(body)
+    if end < len(body):
+        email["next_body_offset"] = end
+        email["body_hint"] = (
+            f"Body truncated at {end:,}/{len(body):,} chars. Call email_deep_context again with body_offset={end} to read on."
+        )
+
+
+def _fit_body_page(payload: dict[str, Any], body: str, offset: int, budget: int) -> None:
+    """Shorten the body page to the response budget, so the generic size guard never cuts it unmarked."""
+    if budget <= 0 or _estimated_json_chars(payload) <= budget:
+        return
+    email = payload["email"]
+    start = min(offset, len(body))
+    end = start + len(email["body_text"])
+    lo, hi = min(start + 200, end), end  # always advance, or paging would never finish
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        _set_body_page(email, body, start, mid)
+        if _estimated_json_chars(payload) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    _set_body_page(email, body, start, lo)
 
 
 def _compact_conversation_debug(debug: Any) -> None:
@@ -219,7 +263,7 @@ def _register_export_tool(mcp: Any, deps: ToolDepsProto) -> None:
 
     @mcp.tool(
         name="email_export",
-        annotations=deps.idempotent_write_annotations("Export Email as HTML/PDF"),
+        annotations=deps.write_tool_annotations("Export Email as HTML/PDF"),
     )
     async def email_export(params: EmailExportInput) -> str:
         """Export a single email or conversation thread as formatted HTML/PDF.
@@ -261,6 +305,23 @@ def _register_export_tool(mcp: Any, deps: ToolDepsProto) -> None:
         return await run_with_db(deps, _work)
 
 
+def _add_browse_bodies(db: ArchiveDatabase, deps: ToolDepsProto, emails: list[dict[str, Any]], render_mode: str) -> None:
+    """Attach the bounded body and its render provenance to each listed email."""
+    max_chars = get_settings().mcp_max_body_chars
+    full_map = db.queries.get_emails_full_batch([email["uid"] for email in emails])
+    for email in emails:
+        full = full_map.get(email["uid"])
+        if full:
+            body_text, body_source = resolve_body_for_render(full, render_mode)
+            body = deps.sanitize(body_text)
+            email["body_text"] = truncate_body(body, max_chars)
+            email["body_render_mode"] = render_mode
+            email["body_render_source"] = body_source
+            weak_message = weak_message_semantics(full)
+            if weak_message:
+                email["weak_message"] = weak_message
+
+
 def _register_browse_tool(mcp: Any, deps: ToolDepsProto) -> None:
     """Register the browse tool without coupling it to sibling tool modules."""
 
@@ -272,7 +333,8 @@ def _register_browse_tool(mcp: Any, deps: ToolDepsProto) -> None:
         """Browse emails, list categories, or browse calendar emails.
 
         Default: paginated email list. Set list_categories=True to get
-        category counts. Set is_calendar=True to browse calendar/meeting emails.
+        category counts. Set is_calendar=True to browse calendar/meeting emails
+        (newest first; only date, offset, limit and body options apply).
         """
 
         def _work(db: ArchiveDatabase) -> str:
@@ -281,15 +343,19 @@ def _register_browse_tool(mcp: Any, deps: ToolDepsProto) -> None:
                 cats = db.queries.category_counts()
                 if not cats:
                     return json_response({"categories": [], "total": 0, "message": "No categories found in the archive."})
-                return json_response({"categories": cats[: params.limit], "total": len(cats)})
+                shown = cats[params.offset : params.offset + params.limit]
+                more = params.offset + len(shown) < len(cats)
+                return json_response({"categories": shown, "total": len(cats), "offset": params.offset, "truncated": more})
 
             # Calendar browsing mode
             if params.is_calendar:
                 emails = db.queries.calendar_emails(
                     date_from=params.date_from,
                     date_to=params.date_to,
-                    limit=params.limit,
-                )
+                    limit=params.offset + params.limit,
+                )[params.offset :]
+                if params.include_body:
+                    _add_browse_bodies(db, deps, emails, params.render_mode)
                 return json_response({"emails": emails, "count": len(emails)})
 
             # Standard email browsing
@@ -305,20 +371,7 @@ def _register_browse_tool(mcp: Any, deps: ToolDepsProto) -> None:
             )
 
             if params.include_body:
-                max_chars = get_settings().mcp_max_body_chars
-                uids = [e["uid"] for e in page["emails"]]
-                full_map = db.queries.get_emails_full_batch(uids)
-                for email in page["emails"]:
-                    full = full_map.get(email["uid"])
-                    if full:
-                        body_text, body_source = resolve_body_for_render(full, params.render_mode)
-                        body = deps.sanitize(body_text)
-                        email["body_text"] = truncate_body(body, max_chars)
-                        email["body_render_mode"] = params.render_mode
-                        email["body_render_source"] = body_source
-                        weak_message = weak_message_semantics(full)
-                        if weak_message:
-                            email["weak_message"] = weak_message
+                _add_browse_bodies(db, deps, page["emails"], params.render_mode)
 
             return json_response(page)
 
@@ -339,13 +392,14 @@ def _register_deep_context_tool(mcp: Any, deps: ToolDepsProto) -> None:
         Replaces 3-5 separate tool calls when investigating a specific email.
         Use after email_triage identifies emails of interest. Required before
         evidence_add to extract exact quotes from the full body text.
+        A long body comes in pages: repeat with body_offset=next_body_offset.
         """
 
         def _work(db: ArchiveDatabase) -> str:
             prepared = _prepare_deep_context_email(db, params, deps)
             if isinstance(prepared, str):
                 return prepared
-            email, result = prepared
+            email, result, body = prepared
             if params.include_thread:
                 _add_deep_thread(result, email, db, deps)
             if params.include_evidence:
@@ -355,35 +409,36 @@ def _register_deep_context_tool(mcp: Any, deps: ToolDepsProto) -> None:
             if params.include_conversation_debug:
                 _add_deep_conversation_debug(result, email, db, params.uid)
 
-            return json_response(
-                _compact_deep_context_payload(result, budget=get_settings().mcp_max_json_response_chars),
-                default=str,
-            )
+            budget = get_settings().mcp_max_json_response_chars
+            payload = _compact_deep_context_payload(result, budget=budget)
+            _fit_body_page(payload, body, params.body_offset, budget)
+            return json_response(payload, default=str)
 
         return await run_with_db(deps, _work)
 
 
 def _prepare_deep_context_email(
     db: ArchiveDatabase, params: EmailDeepContextInput, deps: ToolDepsProto
-) -> tuple[dict, dict] | str:
+) -> tuple[dict, dict, str] | str:
     """Load one email and initialize its public deep-context response."""
     email = db.queries.get_email_full(params.uid)
     if not email:
         return json_error(f"Email not found: {params.uid}. Verify the UID is correct.")
     body_text, body_source = resolve_body_for_render(email, params.render_mode)
-    email["body_text"] = deps.sanitize(body_text)
+    body = deps.sanitize(body_text).replace("\xa0", " ")
+    email["body_text"] = body
     email["body_render_mode"] = params.render_mode
     email["body_render_source"] = body_source
     weak_message = weak_message_semantics(email)
     if weak_message:
         email["weak_message"] = weak_message
     max_body = params.max_body_chars if params.max_body_chars is not None else get_settings().mcp_max_full_body_chars
-    if max_body > 0:
-        email["body_text"] = truncate_body(email["body_text"], max_body)
     result = {"email": _compact_email_for_deep_context(email)}
+    start = min(params.body_offset, len(body))
+    _set_body_page(result["email"], body, start, min(start + max_body, len(body)) if max_body > 0 else len(body))
     if weak_message:
         result["email"]["weak_message"] = weak_message
-    return email, result
+    return email, result, body
 
 
 def _add_deep_thread(result: dict, email: dict, db: ArchiveDatabase, deps: ToolDepsProto) -> None:

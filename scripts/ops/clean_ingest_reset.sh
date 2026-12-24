@@ -25,6 +25,7 @@ Purged by default:
 
 Refused (also with --dry-run):
   - while an MCP server holds mcp_server.lock
+  - while another process (ingest, Streamlit, CLI) has a database open
   - while a metadata database holds evidence items or mailbox state,
     unless --discard-evidence is given
 
@@ -141,6 +142,22 @@ for lock in (path for path in files if path.name == "mcp_server.lock" and path.i
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             sys.exit(f"Refusing reset: an MCP server holds {lock}. Stop the server first.")
+
+
+def is_sqlite(path):
+    with open(path, "rb") as handle:
+        return handle.read(16) == b"SQLite format 3\0"
+
+
+# Recognise databases by content: SQLITE_PATH may use any file name.
+databases = [path for path in files if path.is_file() and is_sqlite(path)]
+for db in databases:
+    # Every open WAL connection keeps SQLite's shared byte range (510 bytes from 2**30 + 2) locked.
+    with open(db, "r+b") as handle:
+        try:
+            fcntl.lockf(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 510, 0x40000002)
+        except OSError:
+            sys.exit(f"Refusing reset: {db} is in use by another process. Stop the ingest or interface first.")
 if discard_evidence:
     sys.exit(0)
 tables = (
@@ -154,7 +171,7 @@ tables = (
     "mailbox_action_events",
     "mailbox_action_attempts",
 )
-for db in (path for path in files if path.suffix == ".db" and path.is_file()):
+for db in databases:
     try:
         conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
         try:

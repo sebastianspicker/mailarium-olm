@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from typing import TYPE_CHECKING, Any
 
 from .models import SearchResult
@@ -10,6 +12,8 @@ if TYPE_CHECKING:
     from mailarium.platform.settings import Settings
 
     from .image_embedder import ImageEmbedder
+
+logger = logging.getLogger(__name__)
 
 
 class ImageSearch:
@@ -20,6 +24,8 @@ class ImageSearch:
         self._image_collection = image_collection
         self._settings = settings
         self._image_embedder: ImageEmbedder | None = None
+        # Parallel first searches must share one embedder, and so one loaded model.
+        self._load_lock = threading.Lock()
 
     def merge(
         self,
@@ -48,7 +54,11 @@ class ImageSearch:
         image_collection = self._image_collection
         if not self._settings.image_search_enabled or image_collection is None:
             return None
-        return image_collection if image_collection.count() else None
+        try:
+            return image_collection if image_collection.count() else None
+        except ValueError as exc:  # image vectors of another model must not take text search down
+            logger.warning("Image search is off for this query: %s", exc)
+            return None
 
     def _image_search_results(
         self,
@@ -58,16 +68,7 @@ class ImageSearch:
         image_collection: Any,
     ) -> list[SearchResult] | None:
         """Encode and query the image space, returning None for an unusable query."""
-        if self._image_embedder is None:
-            from .image_embedder import ImageEmbedder
-
-            self._image_embedder = ImageEmbedder(
-                model_name=self._settings.image_embedding_model,
-                model_revision=self._settings.image_embedding_model_revision,
-                device=self._settings.device,
-                load_mode=self._settings.embedding_load_mode,
-            )
-        query_vector = self._image_embedder.encode_text(query)
+        query_vector = self._current_embedder().encode_text(query)
         if not query_vector:
             return None
         payload = image_collection.query(
@@ -77,6 +78,20 @@ class ImageSearch:
             where=where,
         )
         return _image_results_from_payload(payload)
+
+    def _current_embedder(self) -> ImageEmbedder:
+        """Return the shared image embedder, which loads its model on first use."""
+        with self._load_lock:
+            if self._image_embedder is None:
+                from .image_embedder import ImageEmbedder
+
+                self._image_embedder = ImageEmbedder(
+                    model_name=self._settings.image_embedding_model,
+                    model_revision=self._settings.image_embedding_model_revision,
+                    device=self._settings.device,
+                    load_mode=self._settings.embedding_load_mode,
+                )
+            return self._image_embedder
 
 
 def _image_results_from_payload(payload: dict[str, Any]) -> list[SearchResult]:

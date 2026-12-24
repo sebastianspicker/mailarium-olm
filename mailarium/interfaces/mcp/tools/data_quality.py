@@ -27,7 +27,15 @@ def register(mcp: Any, deps: ToolDepsProto) -> None:
         def _work(db: ArchiveDatabase) -> str:
             return _email_quality_work(db, params)
 
-        return await run_with_db(deps, _work)
+        if params.check != "duplicates":
+            return await run_with_db(deps, _work)
+
+        # The body query locks the archive itself; the long pairwise comparison runs without the lock.
+        def _unlocked() -> str:
+            db = deps.get_archive_database()
+            return _work(db) if db else deps.DB_UNAVAILABLE
+
+        return await deps.offload(_unlocked)
 
 
 def _email_quality_work(db: ArchiveDatabase, params: EmailQualityInput) -> str:
@@ -43,8 +51,12 @@ def _duplicates_quality(db: ArchiveDatabase, params: EmailQualityInput) -> str:
     """Run thresholded duplicate detection and serialize the bounded match set."""
     from mailarium.investigation.dedup_detector import DuplicateDetector
 
-    duplicates = DuplicateDetector(db, threshold=params.threshold).find_duplicates(limit=params.limit)
-    return json_response({"count": len(duplicates), "duplicates": duplicates})
+    detector = DuplicateDetector(db, threshold=params.threshold)
+    duplicates = detector.find_duplicates(limit=params.limit)
+    result: dict[str, Any] = {"count": len(duplicates), "duplicates": duplicates}
+    if detector.not_fully_compared:
+        result["not_fully_compared"] = detector.not_fully_compared
+    return json_response(result)
 
 
 def _languages_quality(db: ArchiveDatabase, _params: EmailQualityInput) -> str:

@@ -24,8 +24,10 @@ from mailarium.ingestion.olm.xml_helpers import (
     _new_xml_parser,
     _parse_address_element,
     _parse_references,
+    _parse_stored_int,
+    _remove_illegal_xml_characters,
 )
-from mailarium.model.rfc2822 import extract_identity_addresses, normalize_date, parse_int
+from mailarium.model.rfc2822 import extract_identity_addresses, normalize_date
 
 from ..records import ParsedMessage
 from .body_forensics import extract_source_headers
@@ -97,10 +99,8 @@ def build_parsed_email_from_parts(parts: ParsedEmailParts, enrichments: ParsedEm
 
 def parse_email_xml(xml_bytes: bytes, source_path: str) -> ParsedMessage | None:
     """Parse a single email XML file from the OLM archive."""
-    try:
-        root = etree.fromstring(xml_bytes, parser=_new_xml_parser())
-    except etree.XMLSyntaxError as exc:
-        logger.warning("Failed to parse email XML %s: %s", source_path, exc)
+    root = _parse_xml_root(xml_bytes, source_path)
+    if root is None:
         return None
 
     ns = _detect_namespace(root)
@@ -113,6 +113,27 @@ def parse_email_xml(xml_bytes: bytes, source_path: str) -> ParsedMessage | None:
     transient_email._olm_root = root
     transient_email._olm_ns = ns
     return email
+
+
+def _parse_xml_root(xml_bytes: bytes, source_path: str) -> etree._Element | None:
+    """Parse strictly, once more without illegal characters if needed, and name the reason when the message is unreadable."""
+    try:
+        return etree.fromstring(xml_bytes, parser=_new_xml_parser())
+    except etree.XMLSyntaxError as exc:
+        error = exc
+    if getattr(error, "code", None) == etree.ErrorTypes.ERR_RESOURCE_LIMIT:
+        logger.warning("Skipping email XML %s, it exceeds a fixed limit of the XML parser: %s", source_path, error)
+        return None
+    cleaned = _remove_illegal_xml_characters(xml_bytes)
+    if cleaned != xml_bytes:
+        try:
+            root = etree.fromstring(cleaned, parser=_new_xml_parser())
+            logger.warning("Removed illegal control characters from email XML %s", source_path)
+            return root
+        except etree.XMLSyntaxError as exc:
+            error = exc
+    logger.warning("Failed to parse email XML %s: %s", source_path, error)
+    return None
 
 
 def _parse_email_parts(root: etree._Element, ns: XmlNamespace, source_path: str) -> ParsedEmailParts:
@@ -195,7 +216,7 @@ def _email_message_fields(root: etree._Element, ns: XmlNamespace) -> dict[str, A
         "conversation_id": _find_text(root, "OPFMessageCopyExchangeConversationId", ns),
         "in_reply_to": _find_text(root, "OPFMessageCopyInReplyTo", ns),
         "references": _parse_references(_find_text(root, "OPFMessageCopyReferences", ns)),
-        "priority": parse_int(_find_text(root, "OPFMessageGetPriority", ns), default=0),
+        "priority": _parse_stored_int(_find_text(root, "OPFMessageGetPriority", ns)),
         "is_read": _find_text(root, "OPFMessageGetIsRead", ns).lower() != "false",
         "categories": _extract_categories(root, ns),
         "thread_topic": _find_text(root, "OPFMessageCopyThreadTopic", ns),

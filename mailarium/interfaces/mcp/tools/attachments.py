@@ -43,9 +43,10 @@ def register(mcp: Any, deps: ToolDepsProto) -> None:
                     filename=params.filename,
                     extension=params.extension,
                     mime_type=params.mime_type,
-                    limit=params.limit,
+                    limit=params.limit + 1,
                 )
-                return json_response({"emails": results, "count": len(results)})
+                shown = results[: params.limit]
+                return json_response({"emails": shown, "count": len(shown), "truncated": len(results) > len(shown)})
             if params.mode == "stats":
                 return json_response(db.attachments.attachment_stats())
             return json_error(f"Invalid mode: {params.mode}. Use 'list', 'search', or 'stats'.")

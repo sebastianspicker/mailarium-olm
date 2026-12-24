@@ -1,4 +1,4 @@
-"""Corpus-vocabulary query expansion with a cached expander."""
+"""Query expansion with ASCII spellings of umlauts and, where stored, archive keywords."""
 
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ logger = logging.getLogger(__name__)
 
 
 class QueryExpansion:
-    """Expand queries with archive keywords and record expansion diagnostics.
+    """Expand queries and record expansion diagnostics.
 
+    ``expand_lanes`` always adds the ASCII spelling of a query with umlauts.
+    Related terms need keywords in the archive's keyword table, which no ingest
+    step fills today; without them ``expand`` returns the query unchanged.
     The ``QueryExpander`` and its pre-computed vocabulary embeddings are built
     once and reused to avoid re-encoding the vocabulary on every call.
     """
@@ -46,7 +49,7 @@ class QueryExpansion:
         return configured_scope if scope is None else scope
 
     def expand(self, query: str, *, scope: str | None = None) -> str:
-        """Expand query with semantically related terms."""
+        """Append related archive keywords to the query, or return it unchanged when the archive has none."""
         resolved_scope = self.resolve_scope(scope)
         self._diagnostics.set_query_expansion(
             {
@@ -59,8 +62,6 @@ class QueryExpansion:
         )
         try:
             expander = self._current_expander()
-            if expander is None:
-                return query
             expanded = expander.expand(query, n_terms=3, scope=resolved_scope)
             self._diagnostics.set_query_expansion(
                 {
@@ -99,8 +100,6 @@ class QueryExpansion:
         )
         try:
             expander = self._current_expander()
-            if expander is None:
-                return [query]
             lanes = expander.expand_lanes(query, n_terms=3, max_lanes=max_lanes, scope=resolved_scope)
             self._diagnostics.set_query_expansion(
                 {
@@ -120,17 +119,15 @@ class QueryExpansion:
         self._database = None
         return []
 
-    def _current_expander(self) -> QueryExpander | None:
-        """Return the cached expander, building it from archive keywords on first use."""
+    def _current_expander(self) -> QueryExpander:
+        """Return the cached expander, or one without a vocabulary while the archive has no keywords."""
         from .query_planning import QueryExpander
 
         db = self._database
-        if db is None:
-            return None
         if self._expander is None:
-            keywords = db.analytics.top_keywords(limit=400)
+            keywords = db.analytics.top_keywords(limit=400) if db is not None else []
             if not keywords:
-                return None
+                return QueryExpander()
             vocab = [kw["keyword"] for kw in keywords]
             self._expander = QueryExpander(model=self._encoder.embedder, vocabulary=vocab)
         return self._expander

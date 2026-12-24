@@ -10,12 +10,13 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -24,6 +25,12 @@ from .usearch_loader import import_index
 
 DEFAULT_PAGE_SIZE = 1000
 _OVERFETCH_MULTIPLIER = 4
+# Vectors held in memory at once while storage is scanned.
+_SCAN_BLOCK_ROWS = 2000
+_READ_PUBLICATION_RETRY_SECONDS = 60.0
+# A journal touching more than this share of the rows is published by a full index build.
+_INCREMENTAL_JOURNAL_SHARE = 0.2
+_INDEX_EXPANSION = 128
 _SAFE_METADATA_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # shortcut: a writer silent this long is treated as dead; raise it if one embedding batch can take longer.
 _STALE_JOURNAL_MINUTES = 10
@@ -142,6 +149,8 @@ class SQLiteVectorCollection:
         self._accelerator_error: str = ""
         self._checkpoint_deferral_depth = 0
         self._checkpoint_pending = False
+        self._generation_scanned = False
+        self._read_publication_after = 0.0  # a search that found the archive busy does not try again before
         self._lock = threading.RLock()
 
     @property
@@ -230,9 +239,9 @@ class SQLiteVectorCollection:
         filtered = [str(chunk_id) for chunk_id in ids if str(chunk_id)]
         if not filtered:
             return
-        with self._lock, self._database_operation():
+        with self._database_operation(), self._lock:
             conn = self._connection()
-            self._assert_active_generation()
+            self._assert_writable_generation()
             external_transaction = conn.in_transaction
             encoded_ids = json.dumps(filtered)
             rows = conn.execute(
@@ -260,7 +269,7 @@ class SQLiteVectorCollection:
 
     def reset(self) -> int:
         """Clear this embedding space without deleting relational email data."""
-        with self._lock, self._database_operation():
+        with self._database_operation(), self._lock:
             conn = self._connection()
             rows = conn.execute(
                 "SELECT vector_id FROM vector_chunks WHERE embedding_space = ?",
@@ -317,6 +326,27 @@ class SQLiteVectorCollection:
             payload["embeddings"] = [record.embedding.tolist() for record in records]
         return payload
 
+    def rows_after(
+        self, vector_id: int, limit: int, *, column: Literal["", "metadata_json", "document"] = ""
+    ) -> list[sqlite3.Row]:
+        """Return the next vector and chunk IDs behind ``vector_id``, so rows deleted meanwhile shift no page.
+
+        The first page checks the stored model of the whole space; a parallel ingest would repeat that for every page.
+        """
+        extra_column = f", {column}" if column else ""
+        with self._database_operation():
+            if vector_id <= 0:
+                self._assert_active_generation()
+            return (
+                self._connection()
+                .execute(
+                    f"""SELECT vector_id, chunk_id{extra_column} FROM vector_chunks
+                         WHERE embedding_space = ? AND vector_id > ? ORDER BY vector_id LIMIT ?""",  # nosec B608
+                    (self.embedding_space, vector_id, limit),
+                )
+                .fetchall()
+            )
+
     def query(
         self,
         *,
@@ -329,7 +359,7 @@ class SQLiteVectorCollection:
         query = _validated_query_vector(query_embeddings, n_results)
         if query is None:
             return _empty_query_result(include)
-        with self._lock, self._database_operation():
+        with self._database_operation(), self._lock:
             snapshot = self._storage_snapshot()
             self._assert_active_generation(snapshot)
             records = self._candidate_records(query, n_results, where, snapshot)
@@ -365,8 +395,10 @@ class SQLiteVectorCollection:
                     )
 
     def checkpoint(self) -> None:
-        """Rebuild and atomically persist the derived USearch accelerator.
+        """Update and atomically persist the derived USearch accelerator.
 
+        The journalled changes are applied to a copy of the published index; the
+        index is built anew when that is not possible or too much has changed.
         A snapshot is tagged with the highest journal sequence it observed.  It
         is published only while that sequence is still current, so a concurrent
         writer can never have its newer operation deleted by this checkpoint.
@@ -377,18 +409,33 @@ class SQLiteVectorCollection:
                 return
         self._checkpoint_now()
 
-    def _checkpoint_now(self) -> None:
+    def _publish_for_reading(self) -> None:
+        """Publish the index for a search, unless another process is busy: exact search answers without it."""
+        with self._lock:
+            if self._checkpoint_deferral_depth:
+                self._checkpoint_pending = True
+                return
+        if time.monotonic() < self._read_publication_after:
+            return
+        try:
+            self._checkpoint_now(wait=False)
+        except (BlockingIOError, sqlite3.OperationalError) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and "locked" not in str(exc):
+                raise
+            self._read_publication_after = time.monotonic() + _READ_PUBLICATION_RETRY_SECONDS
+            logger.warning("Another process is using the archive; searching %s vectors without an index", self.embedding_space)
+
+    def _checkpoint_now(self, *, wait: bool = True) -> None:
         """Publish one checkpoint immediately, bypassing bounded-job deferral."""
-        with self._lock, self._database_operation(), self._checkpoint_file_lock():
+        with self._database_operation(), self._lock, self._checkpoint_file_lock(wait=wait):
             conn = self._connection()
             if conn.in_transaction:
                 return
-            self._assert_active_generation()
             # Staging happens under the file lock, so any matching temp file is a leftover from a killed process.
             for stale in self.vector_index_path.glob(f".{glob.escape(self.embedding_space)}.usearch.*.tmp"):
                 stale.unlink(missing_ok=True)
             for _attempt in range(2):
-                records, applied_seq, dimensions, index = self._checkpoint_snapshot(conn)
+                item_count, applied_seq, dimensions, index = self._checkpoint_snapshot(conn)
                 # Save and hash outside the write lock so writers only wait for the rename and state update.
                 staged = self._stage_index_file(index) if index is not None else None
                 try:
@@ -401,7 +448,7 @@ class SQLiteVectorCollection:
                         continue
                     status = self._publish_checkpoint(
                         conn,
-                        records=records,
+                        item_count=item_count,
                         applied_seq=applied_seq,
                         dimensions=dimensions,
                         index=index,
@@ -421,27 +468,82 @@ class SQLiteVectorCollection:
     def _checkpoint_snapshot(
         self,
         conn: sqlite3.Connection,
-    ) -> tuple[list[VectorRecord], int, int, Any | None]:
-        """Read one durable vector snapshot and build its optional accelerator."""
+    ) -> tuple[int, int, int, Any | None]:
+        """Read one durable vector snapshot and derive its optional accelerator within one read transaction."""
         conn.execute("BEGIN")
         try:
-            records = self._select_records()
+            snapshot = self._storage_snapshot()
+            self._assert_active_generation(snapshot)
             applied_seq = self._pending_sequence()
+            item_count, dimensions = self._uniform_dimensions()
+            try:
+                index = self._updated_index(snapshot, applied_seq, item_count) if item_count else None
+                if index is None and item_count:
+                    index = _build_usearch_index(self._vector_blocks(dimensions), dimensions)
+            except ImportError as exc:
+                index = None
+                self._accelerator_error = str(exc)
         finally:
             conn.rollback()
-        dimensions = _uniform_vector_dimensions(records, self.embedding_space)
+        return item_count, applied_seq, dimensions, index
+
+    def _uniform_dimensions(self) -> tuple[int, int]:
+        """Return the row count and shared vector width, or reject mixed dimensions in this space."""
+        row = (
+            self._connection()
+            .execute(
+                """SELECT COUNT(*), COALESCE(MIN(dv.dimensions), 0), COALESCE(MAX(dv.dimensions), 0)
+                     FROM vector_chunks AS vc
+                     JOIN dense_vectors AS dv ON dv.vector_id = vc.vector_id
+                    WHERE vc.embedding_space = ?""",
+                (self.embedding_space,),
+            )
+            .fetchone()
+        )
+        if row[1] != row[2]:
+            raise ValueError(f"Mixed vector dimensions in embedding space {self.embedding_space!r}")
+        return int(row[0]), int(row[1])
+
+    def _updated_index(self, snapshot: _StorageSnapshot, applied_seq: int, item_count: int) -> Any | None:
+        """Apply the journal to a private copy of the published index, or return None when a full build is due."""
+        state = snapshot.index_state
+        if state is None or not self._index_state_matches_storage(self._index_file, snapshot):
+            return None
+        published_seq, dimensions, published_count = state[:3]
+        # Repeated changes slowly lower recall, so build anew each time as many changes as rows have accumulated.
+        if applied_seq // item_count > published_seq // max(published_count, 1):
+            return None
+        changed = self._journalled_ids()
+        if changed.size > item_count * _INCREMENTAL_JOURNAL_SHARE:
+            return None
         try:
-            index = _build_usearch_index(records, dimensions) if records else None
-        except ImportError as exc:
-            index = None
-            self._accelerator_error = str(exc)
-        return records, applied_seq, dimensions, index
+            index = self._restored_index()
+            if changed.size:
+                index.remove(changed)
+            for ids, vectors in self._vector_blocks(dimensions, pending_only=True):
+                index.add(ids.astype(np.uint64), vectors, copy=True)
+            if len(index) == item_count:
+                return index
+            logger.warning("Updated USearch index does not match storage; building it anew")
+        except ImportError:
+            raise
+        except Exception:
+            logger.warning("USearch index update failed; building it anew", exc_info=True)
+        return None
+
+    def _journalled_ids(self) -> np.ndarray:
+        """Return the distinct vector IDs changed since the last published index."""
+        rows = self._connection().execute(
+            "SELECT DISTINCT vector_id FROM vector_index_ops WHERE embedding_space = ?",
+            (self.embedding_space,),
+        )
+        return np.fromiter((row[0] for row in rows), dtype=np.uint64)
 
     def _publish_checkpoint(
         self,
         conn: sqlite3.Connection,
         *,
-        records: Sequence[VectorRecord],
+        item_count: int,
         applied_seq: int,
         dimensions: int,
         index: Any | None,
@@ -449,11 +551,11 @@ class SQLiteVectorCollection:
     ) -> str:
         """Publish a current snapshot and consume its journal rows atomically."""
         try:
-            file_sha256, status = self._publish_index_file(records, index, dimensions, staged)
+            file_sha256, status = self._publish_index_file(item_count, index, dimensions, staged)
             self._record_state(
                 dimensions=dimensions,
                 applied_seq=applied_seq,
-                item_count=len(records),
+                item_count=item_count,
                 file_sha256=file_sha256,
                 status=status,
             )
@@ -472,13 +574,13 @@ class SQLiteVectorCollection:
 
     def _publish_index_file(
         self,
-        records: Sequence[VectorRecord],
+        item_count: int,
         index: Any | None,
         dimensions: int,
         staged: tuple[Path, str] | None,
     ) -> tuple[str, str]:
         """Replace derived index state for one already-validated snapshot and its staged file."""
-        if not records:
+        if not item_count:
             self._remove_index_file()
             self._index = None
             self._index_dimensions = None
@@ -523,9 +625,9 @@ class SQLiteVectorCollection:
         _validate_parallel_rows(ids, embeddings, documents, metadatas)
         if not ids:
             return
-        with self._lock, self._database_operation():
+        with self._database_operation(), self._lock:
             conn = self._connection()
-            self._assert_active_generation()
+            self._assert_writable_generation()
             external_transaction = conn.in_transaction
             try:
                 for chunk_id, embedding_value, document, metadata_value in zip(
@@ -616,21 +718,23 @@ class SQLiteVectorCollection:
         """Query USearch with overfetch and fall back to exact SQLite filtering when needed."""
         snapshot = self._ensure_index(snapshot)
         if self._index is None or self._index_dimensions != int(query.size):
-            return self._filtered_records(where)
+            return self._exact_records(query, n_results, where)
         requested = min(max(n_results * _OVERFETCH_MULTIPLIER, n_results), snapshot.item_count)
         try:
             matches = self._index.search(query, requested)
             vector_ids = [int(key) for key in matches.keys]
         except Exception:
             logger.warning("USearch query failed; using exact SQLite scan", exc_info=True)
-            return self._filtered_records(where)
+            return self._exact_records(query, n_results, where)
         if snapshot.has_pending_operations:
-            vector_ids = list(dict.fromkeys([*vector_ids, *self._pending_upsert_ids()]))
+            # Rows written since the last published index, which ANN cannot find yet.
+            pending = self._exact_top_ids(query, n_results, where, pending_only=True)
+            vector_ids = list(dict.fromkeys([*vector_ids, *pending]))
         records = self._select_records(vector_ids=vector_ids)
         filtered = [record for record in records if _metadata_matches(record.metadata, where)]
         if len(filtered) >= min(n_results, snapshot.item_count):
             return filtered
-        return self._filtered_records(where)
+        return self._exact_records(query, n_results, where)
 
     def _recent_journal_activity(self) -> bool:
         """Return whether the newest pending journal write is recent enough that its writer may still publish it."""
@@ -645,18 +749,62 @@ class SQLiteVectorCollection:
         )
         return bool(row and row[0])
 
-    def _pending_upsert_ids(self) -> list[int]:
-        """Return vector IDs written since the last published index, which ANN cannot find yet."""
-        rows = self._connection().execute(
-            "SELECT DISTINCT vector_id FROM vector_index_ops WHERE embedding_space = ? AND operation = 'upsert'",
-            (self.embedding_space,),
-        )
-        return [int(row[0]) for row in rows]
+    def _exact_records(self, query: np.ndarray, n_results: int, where: Mapping[str, Any] | None) -> list[VectorRecord]:
+        """Return the nearest canonical records that satisfy one metadata predicate, without an index."""
+        return self._select_records(vector_ids=self._exact_top_ids(query, n_results, where))
 
-    def _filtered_records(self, where: Mapping[str, Any] | None) -> list[VectorRecord]:
-        """Return all canonical records that satisfy one metadata predicate."""
-        records = self._select_records(metadata_filter=_sql_metadata_filter(where))
-        return [record for record in records if _metadata_matches(record.metadata, where)]
+    def _exact_top_ids(
+        self,
+        query: np.ndarray,
+        n_results: int,
+        where: Mapping[str, Any] | None,
+        *,
+        pending_only: bool = False,
+    ) -> list[int]:
+        """Return the nearest vector IDs in rank order while holding one block of vectors at a time."""
+        query_norm = float(np.linalg.norm(query))
+        if query_norm <= 1e-12:
+            return []
+        best_ids = np.empty(0, dtype=np.int64)
+        best_distances = np.empty(0, dtype=np.float64)
+        for ids, vectors in self._vector_blocks(int(query.size), where=where, pending_only=pending_only):
+            best_ids = np.concatenate((best_ids, ids))
+            best_distances = np.concatenate((best_distances, _cosine_distances(query, query_norm, vectors)))
+            order = np.lexsort((best_ids, best_distances))[:n_results]
+            best_ids, best_distances = best_ids[order], best_distances[order]
+        return [int(vector_id) for vector_id in best_ids]
+
+    def _vector_blocks(
+        self,
+        dimensions: int,
+        *,
+        where: Mapping[str, Any] | None = None,
+        pending_only: bool = False,
+    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Yield bounded blocks of vector IDs and float32 vectors of one width, in vector-ID order."""
+        metadata_filter = _sql_metadata_filter(where)
+        clauses = ["vc.embedding_space = ?", "dv.dimensions = ?", *metadata_filter.clauses]
+        params: list[Any] = [self.embedding_space, dimensions, *metadata_filter.params]
+        if pending_only:
+            clauses.append(
+                "vc.vector_id IN (SELECT vector_id FROM vector_index_ops WHERE embedding_space = ? AND operation = 'upsert')"
+            )
+            params.append(self.embedding_space)
+        metadata_column = "NULL" if metadata_filter.complete else "vc.metadata_json"
+        cursor = self._connection().execute(
+            f"""SELECT vc.vector_id, dv.vector_f32, {metadata_column}
+                  FROM vector_chunks AS vc
+                  JOIN dense_vectors AS dv ON dv.vector_id = vc.vector_id
+                 WHERE {" AND ".join(clauses)}
+              ORDER BY vc.vector_id""",  # nosec B608
+            params,
+        )
+        while rows := cursor.fetchmany(_SCAN_BLOCK_ROWS):
+            if not metadata_filter.complete:
+                rows = [row for row in rows if _metadata_matches(_decoded_metadata(row[2]), where)]
+            if rows:
+                ids = np.fromiter((row[0] for row in rows), dtype=np.int64, count=len(rows))
+                yield ids, np.frombuffer(b"".join(row[1] for row in rows), dtype="<f4").reshape(len(rows), dimensions)
 
     def _ensure_index(self, snapshot: _StorageSnapshot) -> _StorageSnapshot:
         """Restore or keep the published USearch accelerator; rebuild it only when no writer has pending work.
@@ -669,13 +817,13 @@ class SQLiteVectorCollection:
         self._assert_active_generation(snapshot)
         if snapshot.has_pending_operations and not self._recent_journal_activity():
             # The writer that deferred these operations is gone (crash or kill); publish them once.
-            self.checkpoint()
+            self._publish_for_reading()
             snapshot = self._storage_snapshot(force=True)
         path = self._index_file
         state = snapshot.index_state
         if self._index is not None:
             # Deleted rows drop out in _select_records, rows written since the last publish join the
-            # candidates from the journal (_pending_upsert_ids), and _exact_hits re-scores from SQLite.
+            # candidates from the journal (_exact_top_ids), and _exact_hits re-scores from SQLite.
             if self._cached_index_state == state and self._index_state_matches_storage(path, snapshot):
                 return snapshot
             # Another process may have checkpointed after this collection loaded
@@ -687,17 +835,24 @@ class SQLiteVectorCollection:
         if not self._index_state_matches_storage(path, snapshot):
             if snapshot.has_pending_operations:
                 return snapshot
-            self.checkpoint()
+            self._publish_for_reading()
             return self._storage_snapshot(force=True)
-        return self._restore_index(path, snapshot)
+        return self._restore_index(snapshot)
 
-    def _restore_index(self, path: Path, snapshot: _StorageSnapshot) -> _StorageSnapshot:
+    def _restored_index(self) -> Any:
+        """Load a new in-memory copy of the published USearch file."""
+        index = import_index().restore(str(self._index_file), view=False)
+        if index is None:
+            raise RuntimeError("USearch index restore returned no index")
+        # The file does not store these, and the defaults find fewer true neighbours.
+        index.expansion_add = _INDEX_EXPANSION
+        index.expansion_search = _INDEX_EXPANSION
+        return index
+
+    def _restore_index(self, snapshot: _StorageSnapshot) -> _StorageSnapshot:
         """Load the published USearch file, rebuilding it after a failure only when no writer has pending work."""
         try:
-            Index = import_index()
-            index = Index.restore(str(path), view=False)
-            if index is None:
-                raise RuntimeError("USearch index restore returned no index")
+            index = self._restored_index()
             self._index = index
             self._index_dimensions = int(index.ndim)
             self._cached_index_state = snapshot.index_state
@@ -709,7 +864,7 @@ class SQLiteVectorCollection:
             self._index_dimensions = None
             self._cached_index_state = None
             if not snapshot.has_pending_operations:
-                self.checkpoint()
+                self._publish_for_reading()
                 snapshot = self._storage_snapshot(force=True)
         return snapshot
 
@@ -778,14 +933,14 @@ class SQLiteVectorCollection:
             yield
 
     @contextmanager
-    def _checkpoint_file_lock(self) -> Iterator[None]:
-        """Serialize checkpoint publication across processes for one index file."""
+    def _checkpoint_file_lock(self, *, wait: bool) -> Iterator[None]:
+        """Serialize checkpoint publication across processes for one index file; without *wait* a held lock raises."""
         import fcntl
 
         self.vector_index_path.mkdir(parents=True, exist_ok=True)
         lock_path = self.vector_index_path / f".{self.embedding_space}.usearch.lock"
         with lock_path.open("a+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 yield
             finally:
@@ -800,10 +955,37 @@ class SQLiteVectorCollection:
             and snapshot.min_model_revision == snapshot.max_model_revision == expected[1]
         )
         if not generation_matches:
-            raise ValueError(
-                f"Embedding generation mismatch in space {self.embedding_space!r}; "
-                "reset and re-embed this space before reading or writing it"
+            raise self._generation_mismatch()
+
+    def _generation_mismatch(self) -> ValueError:
+        """Describe stored vectors that this collection's model did not produce."""
+        return ValueError(
+            f"Embedding generation mismatch in space {self.embedding_space!r}; "
+            "reset and re-embed this space before reading or writing it"
+        )
+
+    def _assert_writable_generation(self) -> None:
+        """Check the stored model before a write without scanning the space for every batch.
+
+        The first write scans everything.  Since each writer matches the rows it finds, the oldest and
+        newest row then stand for the space; reads and index publication still scan it completely.
+        """
+        if not self._generation_scanned:
+            self._assert_active_generation()
+            self._generation_scanned = True
+            return
+        for direction in ("ASC", "DESC"):
+            row = (
+                self._connection()
+                .execute(
+                    f"""SELECT COALESCE(model_id, ''), COALESCE(model_revision, '') FROM vector_chunks
+                         WHERE embedding_space = ? ORDER BY vector_id {direction} LIMIT 1""",  # nosec B608
+                    (self.embedding_space,),
+                )
+                .fetchone()
             )
+            if row is not None and tuple(row) != (self.model_id, self.model_revision):
+                raise self._generation_mismatch()
 
     def _index_state_matches_storage(self, path: Path, snapshot: _StorageSnapshot) -> bool:
         """Verify index status, model generation, checksum, and item count against SQLite.
@@ -1027,16 +1209,22 @@ def get_vector_ids_for_uids(database: ArchiveDatabase, uids: Sequence[str]) -> s
     return {str(row["chunk_id"]) for row in rows}
 
 
+def get_stored_chunk_ids(database: ArchiveDatabase, chunk_ids: Sequence[str]) -> set[str]:
+    """Return which of these chunks have a stored vector, without reading the rest of the archive."""
+    with _operation_context(database.operation):
+        rows = database.conn.execute(
+            "SELECT chunk_id FROM vector_chunks WHERE chunk_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(chunk_ids)),),
+        ).fetchall()
+    return {str(row["chunk_id"]) for row in rows}
+
+
 def iter_vector_ids(collection: SQLiteVectorCollection, page_size: int = DEFAULT_PAGE_SIZE) -> Iterator[str]:
     """Iterate all IDs in stable vector-ID order."""
-    offset = 0
-    while True:
-        batch = collection.get(include=[], limit=page_size, offset=offset)
-        rows = batch.get("ids") or []
-        if not rows:
-            break
-        yield from rows
-        offset += len(rows)
+    after = 0
+    while rows := collection.rows_after(after, page_size):
+        yield from (str(row["chunk_id"]) for row in rows)
+        after = int(rows[-1]["vector_id"])
 
 
 def iter_vector_metadatas(
@@ -1044,14 +1232,10 @@ def iter_vector_metadatas(
     page_size: int = DEFAULT_PAGE_SIZE,
 ) -> Iterator[dict[str, Any]]:
     """Iterate all metadata rows in stable vector-ID order."""
-    offset = 0
-    while True:
-        batch = collection.get(include=["metadatas"], limit=page_size, offset=offset)
-        rows = batch.get("metadatas") or []
-        if not rows:
-            break
-        yield from (dict(row) for row in rows if row)
-        offset += len(rows)
+    after = 0
+    while rows := collection.rows_after(after, page_size, column="metadata_json"):
+        yield from (metadata for row in rows if (metadata := _decoded_metadata(row["metadata_json"])))
+        after = int(rows[-1]["vector_id"])
 
 
 def _validate_parallel_rows(
@@ -1070,12 +1254,6 @@ def _record_from_row(row: sqlite3.Row) -> VectorRecord:
     """Decode one SQLite vector row into owned float32 data and safe metadata."""
     dimensions = int(row["dimensions"])
     embedding = np.frombuffer(row["vector_f32"], dtype="<f4", count=dimensions).copy()
-    try:
-        metadata = json.loads(str(row["metadata_json"] or "{}"))
-    except json.JSONDecodeError:
-        metadata = {}
-    if not isinstance(metadata, dict):
-        metadata = {}
     return VectorRecord(
         vector_id=int(row["vector_id"]),
         chunk_id=str(row["chunk_id"]),
@@ -1083,36 +1261,43 @@ def _record_from_row(row: sqlite3.Row) -> VectorRecord:
         embedding_space=str(row["embedding_space"]),
         kind=str(row["kind"] or ""),
         document=str(row["document"] or ""),
-        metadata=metadata,
+        metadata=_decoded_metadata(row["metadata_json"]),
         embedding=embedding,
     )
 
 
-def _build_usearch_index(records: Sequence[VectorRecord], dimensions: int) -> Any:
-    """Build a cosine USearch index keyed by stable database vector IDs."""
+def _decoded_metadata(value: Any) -> dict[str, Any]:
+    """Decode stored metadata JSON, reading malformed or non-object values as empty."""
+    try:
+        metadata = json.loads(str(value or "{}"))
+    except json.JSONDecodeError:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _build_usearch_index(blocks: Iterable[tuple[np.ndarray, np.ndarray]], dimensions: int) -> Any:
+    """Build a cosine USearch index keyed by stable database vector IDs from blocks of IDs and vectors."""
     Index = import_index()
     index = Index(
         ndim=dimensions,
         metric="cos",
         dtype="f32",
         connectivity=16,
-        expansion_add=128,
-        expansion_search=128,
+        expansion_add=_INDEX_EXPANSION,
+        expansion_search=_INDEX_EXPANSION,
     )
-    keys = np.asarray([record.vector_id for record in records], dtype=np.uint64)
-    vectors = np.vstack([record.embedding for record in records]).astype(np.float32, copy=False)
-    index.add(keys, vectors, copy=True)
+    for ids, vectors in blocks:
+        index.add(ids.astype(np.uint64), vectors, copy=True)
     return index
 
 
-def _uniform_vector_dimensions(records: Sequence[VectorRecord], embedding_space: str) -> int:
-    """Return the shared vector width or reject mixed dimensions in one space."""
-    if not records:
-        return 0
-    dimensions = int(records[0].embedding.size)
-    if any(record.embedding.size != dimensions for record in records):
-        raise ValueError(f"Mixed vector dimensions in embedding space {embedding_space!r}")
-    return dimensions
+def _cosine_distances(query: np.ndarray, query_norm: float, vectors: np.ndarray) -> np.ndarray:
+    """Return the distances _exact_hits computes, with the same float32 rounding, for a block of vectors."""
+    norms = np.sqrt(np.vecdot(vectors, vectors)).astype(np.float64)
+    usable = norms > 1e-12
+    divisors = np.where(usable, query_norm * norms, 1.0).astype(np.float32)
+    similarities = np.where(usable, np.vecdot(vectors, query) / divisors, 0.0).astype(np.float64)
+    return np.clip(1.0 - similarities, 0.0, 2.0)
 
 
 def _exact_hits(query: np.ndarray, records: Sequence[VectorRecord], n_results: int) -> list[VectorHit]:
@@ -1150,11 +1335,20 @@ class _SQLMetadataFilter:
 
 
 def _sql_metadata_filter(where: Mapping[str, Any] | None) -> _SQLMetadataFilter:
-    """Translate top-level scalar equality filters to SQL with the same match semantics as _metadata_matches."""
+    """Translate scalar equality and uid membership to SQL with the same match semantics as _metadata_matches."""
     clauses: list[str] = []
     params: list[Any] = []
     complete = True
     for key, expected in (where or {}).items():
+        if (uids := _uid_membership(key, expected)) is not None:
+            clauses.append("vc.email_uid IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(uids))
+            # The column also holds uids derived from the chunk id, which the metadata filter does not match.
+            clauses.append(
+                "CASE WHEN json_valid(vc.metadata_json) AND json_type(vc.metadata_json, '$.uid') = 'text' "
+                "THEN json_extract(vc.metadata_json, '$.uid') END = vc.email_uid"
+            )
+            continue
         # None matches missing keys in Python, and huge ints do not bind, so those stay in Python.
         scalar = isinstance(expected, str | float) or (isinstance(expected, int) and abs(expected) < 2**63)
         if not scalar or not _SAFE_METADATA_KEY.fullmatch(key):
@@ -1173,6 +1367,17 @@ def _sql_metadata_filter(where: Mapping[str, Any] | None) -> _SQLMetadataFilter:
         )
         params.append(expected)
     return _SQLMetadataFilter(clauses, params, complete)
+
+
+def _uid_membership(key: str, expected: Any) -> list[str] | None:
+    """Return the uids of a ``{"uid": {"$in": ...}}`` condition, or None for any other condition."""
+    if key != "uid" or not isinstance(expected, Mapping) or set(expected) != {"$in"}:
+        return None
+    values = expected["$in"]
+    if isinstance(values, str) or not isinstance(values, Sequence | Set):
+        return None
+    uids = list(values)
+    return uids if all(isinstance(uid, str) and uid for uid in uids) else None
 
 
 def _metadata_matches(metadata: Mapping[str, Any], where: Mapping[str, Any] | None) -> bool:
@@ -1225,10 +1430,11 @@ def _operator_condition_matches(actual: Any, operator: str, expected: Any) -> bo
 
 
 def _sequence_operator_matches(actual: Any, operator: str, expected: Any) -> bool:
-    """Evaluate $in or $nin only when the expected operand is a non-string sequence."""
-    if not isinstance(expected, Sequence) or isinstance(expected, str):
+    """Evaluate $in or $nin only when the expected operand is a non-string sequence or a set."""
+    if not isinstance(expected, Sequence | Set) or isinstance(expected, str):
         return False
-    contained = actual in expected
+    # Lists and objects are never members of a set, and cannot be looked up in one.
+    contained = not (isinstance(expected, Set) and isinstance(actual, list | dict)) and actual in expected
     return contained if operator == "$in" else not contained
 
 

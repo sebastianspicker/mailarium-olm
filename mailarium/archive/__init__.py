@@ -7,6 +7,7 @@ work.  Its caller owns the returned connection and must close it deterministical
 
 from .database import ArchiveDatabase
 from .repositories.mailbox.repository import MailboxRepository
+from .schema.tables import ArchiveVersionError
 
 
 def open_archive_database(
@@ -18,4 +19,4 @@ def open_archive_database(
     return ArchiveDatabase(sqlite_path, busy_timeout_ms=busy_timeout_ms)
 
 
-__all__ = ["ArchiveDatabase", "MailboxRepository", "open_archive_database"]
+__all__ = ["ArchiveDatabase", "ArchiveVersionError", "MailboxRepository", "open_archive_database"]

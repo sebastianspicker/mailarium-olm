@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 _KNOWN_TABLES = {
     "emails",
     "ingestion_runs",
+    "email_ingest_state",
     "evidence_items",
     "attachments",
     "entity_mentions",
@@ -58,18 +59,26 @@ def _add_columns_safe(
             cur.execute(_alter_table_add_column_sql(table, safe_col, col_type))
 
 
+def execute_statements(cur: sqlite3.Cursor, script: str) -> None:
+    """Run a DDL script within the open transaction, which ``executescript`` would commit first.
+
+    The schema scripts contain no semicolon inside a literal, comment, or trigger.
+    """
+    for statement in script.split(";"):
+        if statement.strip():
+            cur.execute(statement)
+
+
 def apply_pending_migrations_impl(
-    conn: sqlite3.Connection,
     cur: sqlite3.Cursor,
     *,
+    current: int,
     schema_version: int,
     table_columns: Callable[[sqlite3.Cursor, str], set[str]],
     sparse_schema_sql: str,
     vector_schema_sql: str,
 ) -> None:
-    """Apply any pending schema migrations and persist the current version."""
-    row = cur.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()
-    current = row[0] if row and row[0] else 0
+    """Apply the migrations newer than ``current`` and record the version; the caller commits."""
     for version, migration in _migration_steps(cur, table_columns, sparse_schema_sql, vector_schema_sql):
         if current < version:
             migration()
@@ -78,12 +87,16 @@ def apply_pending_migrations_impl(
             "INSERT OR REPLACE INTO schema_version(version) VALUES(?)",
             (schema_version,),
         )
-    conn.commit()
-    if current < schema_version:
-        if current:
-            logger.info("Upgraded archive schema from v%d to v%d", current, schema_version)
-        else:
-            logger.info("Initialized archive schema v%d", schema_version)
+
+
+def log_schema_change(previous: int, schema_version: int) -> None:
+    """Report a committed schema upgrade or initialization once."""
+    if previous == schema_version:
+        return
+    if previous:
+        logger.info("Upgraded archive schema from v%d to v%d", previous, schema_version)
+    else:
+        logger.info("Initialized archive schema v%d", schema_version)
 
 
 def _migration_steps(
@@ -130,6 +143,7 @@ def _migration_steps(
         (34, lambda: _migrate_to_v34(cur)),
         (35, lambda: _migrate_to_v35(cur, table_columns=table_columns, vector_schema_sql=vector_schema_sql)),
         (36, lambda: _migrate_to_v36(cur)),
+        (37, with_columns(_migrate_to_v37)),
     )
 
 
@@ -146,28 +160,25 @@ def _migrate_to_v3(cur: sqlite3.Cursor, *, table_columns: Callable[[sqlite3.Curs
 
 def _migrate_to_v4(cur: sqlite3.Cursor, *, table_columns: Callable[[sqlite3.Cursor, str], set[str]]) -> None:
     """Add chain-of-custody columns and tables (schema v4)."""
-    ir_cols = table_columns(cur, "ingestion_runs")
-    if "olm_sha256" not in ir_cols:
-        cur.execute("ALTER TABLE ingestion_runs ADD COLUMN olm_sha256 TEXT")
-        cur.execute("ALTER TABLE ingestion_runs ADD COLUMN file_size_bytes INTEGER")
-        cur.execute("ALTER TABLE ingestion_runs ADD COLUMN custodian TEXT DEFAULT 'system'")
-        logger.debug("Schema migration v4: added ingestion_runs custody columns")
-
-    em_cols = table_columns(cur, "emails")
-    if "content_sha256" not in em_cols:
-        cur.execute("ALTER TABLE emails ADD COLUMN content_sha256 TEXT")
-        logger.debug("Schema migration v4: added emails.content_sha256")
-
-    ev_cols = table_columns(cur, "evidence_items")
-    if "content_hash" not in ev_cols:
-        cur.execute("ALTER TABLE evidence_items ADD COLUMN content_hash TEXT")
-        cur.execute("ALTER TABLE evidence_items ADD COLUMN ingestion_run_id INTEGER")
-        logger.debug("Schema migration v4: added evidence_items custody columns")
+    _add_columns_safe(
+        cur,
+        "ingestion_runs",
+        {"olm_sha256": "TEXT", "file_size_bytes": "INTEGER", "custodian": "TEXT DEFAULT 'system'"},
+        existing=table_columns(cur, "ingestion_runs"),
+    )
+    _add_columns_safe(cur, "emails", {"content_sha256": "TEXT"}, existing=table_columns(cur, "emails"))
+    _add_columns_safe(
+        cur,
+        "evidence_items",
+        {"content_hash": "TEXT", "ingestion_run_id": "INTEGER"},
+        existing=table_columns(cur, "evidence_items"),
+    )
+    logger.debug("Schema migration v4: added chain-of-custody columns")
 
 
 def _migrate_to_v5(cur: sqlite3.Cursor, *, sparse_schema_sql: str) -> None:
     """Add sparse_vectors table (schema v5)."""
-    cur.executescript(sparse_schema_sql)
+    execute_statements(cur, sparse_schema_sql)
     logger.debug("Schema migration v5: created sparse_vectors table")
 
 
@@ -429,7 +440,8 @@ def _migrate_to_v24(cur: sqlite3.Cursor, *, table_columns: Callable[[sqlite3.Cur
 
 def _migrate_to_v25(cur: sqlite3.Cursor) -> None:
     """Add evidence-candidate persistence for archive-harvest runs (schema v25)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS evidence_candidates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -467,7 +479,7 @@ CREATE INDEX IF NOT EXISTS idx_evidence_candidates_run ON evidence_candidates(ru
 CREATE INDEX IF NOT EXISTS idx_evidence_candidates_email ON evidence_candidates(email_uid);
 CREATE INDEX IF NOT EXISTS idx_evidence_candidates_status ON evidence_candidates(status);
 CREATE INDEX IF NOT EXISTS idx_evidence_candidates_exact ON evidence_candidates(verified_exact);
-"""
+""",
     )
     logger.debug("Schema migration v25: added evidence_candidates harvest table")
 
@@ -520,7 +532,8 @@ def _migrate_to_v28(cur: sqlite3.Cursor, *, table_columns: Callable[[sqlite3.Cur
 
 def _migrate_to_v29(cur: sqlite3.Cursor) -> None:
     """Add per-surface language analytics table (schema v29)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS language_surface_analytics (
     email_uid TEXT NOT NULL REFERENCES emails(uid) ON DELETE CASCADE,
@@ -539,14 +552,15 @@ CREATE TABLE IF NOT EXISTS language_surface_analytics (
 );
 CREATE INDEX IF NOT EXISTS idx_language_surface_scope ON language_surface_analytics(surface_scope, detected_language);
 CREATE INDEX IF NOT EXISTS idx_language_surface_email ON language_surface_analytics(email_uid);
-"""
+""",
     )
     logger.debug("Schema migration v29: added per-surface language analytics table")
 
 
 def _migrate_to_v30(cur: sqlite3.Cursor) -> None:
     """Add source-aware event record persistence table (schema v30)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS event_records (
     event_key TEXT PRIMARY KEY,
@@ -569,14 +583,15 @@ CREATE TABLE IF NOT EXISTS event_records (
 );
 CREATE INDEX IF NOT EXISTS idx_event_records_uid ON event_records(email_uid, event_kind);
 CREATE INDEX IF NOT EXISTS idx_event_records_scope ON event_records(source_scope, event_kind);
-"""
+""",
     )
     logger.debug("Schema migration v30: added event_records table")
 
 
 def _migrate_to_v31(cur: sqlite3.Cursor) -> None:
     """Add entity occurrence-level provenance table (schema v31)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS entity_occurrences (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -596,14 +611,15 @@ CREATE TABLE IF NOT EXISTS entity_occurrences (
 );
 CREATE INDEX IF NOT EXISTS idx_entity_occurrences_uid ON entity_occurrences(email_uid, source_scope);
 CREATE INDEX IF NOT EXISTS idx_entity_occurrences_entity_id ON entity_occurrences(entity_id, extracted_at);
-"""
+""",
     )
     logger.debug("Schema migration v31: added entity_occurrences table")
 
 
 def _migrate_to_v32(cur: sqlite3.Cursor) -> None:
     """Add resumable ingest checkpoint table (schema v32)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS ingest_checkpoints (
     run_id INTEGER PRIMARY KEY REFERENCES ingestion_runs(id) ON DELETE CASCADE,
@@ -616,7 +632,7 @@ CREATE TABLE IF NOT EXISTS ingest_checkpoints (
     updated_at TEXT DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_ingest_checkpoints_olm_path ON ingest_checkpoints(olm_path, status, updated_at);
-"""
+""",
     )
     logger.debug("Schema migration v32: added ingest_checkpoints table")
 
@@ -636,7 +652,8 @@ def _migrate_to_v33(cur: sqlite3.Cursor) -> None:
 
 def _migrate_to_v34(cur: sqlite3.Cursor) -> None:
     """Add durable attachment surface child table (schema v34)."""
-    cur.executescript(
+    execute_statements(
+        cur,
         """\
 CREATE TABLE IF NOT EXISTS attachment_surfaces (
     surface_id TEXT NOT NULL,
@@ -661,7 +678,7 @@ CREATE TABLE IF NOT EXISTS attachment_surfaces (
 CREATE INDEX IF NOT EXISTS idx_attachment_surfaces_email_uid ON attachment_surfaces(email_uid);
 CREATE INDEX IF NOT EXISTS idx_attachment_surfaces_attachment_id ON attachment_surfaces(attachment_id);
 CREATE INDEX IF NOT EXISTS idx_attachment_surfaces_kind ON attachment_surfaces(surface_kind);
-"""
+""",
     )
     logger.debug("Schema migration v34: added attachment_surfaces table")
 
@@ -673,7 +690,7 @@ def _migrate_to_v35(
     vector_schema_sql: str,
 ) -> None:
     """Add canonical dense-vector persistence and sparse model provenance."""
-    cur.executescript(vector_schema_sql)
+    execute_statements(cur, vector_schema_sql)
     existing = table_columns(cur, "sparse_vectors")
     _add_columns_safe(
         cur,
@@ -691,6 +708,20 @@ def _migrate_to_v35(
 
 def _migrate_to_v36(cur: sqlite3.Cursor) -> None:
     """Add canonical mailbox source, synchronization, and action state."""
-    cur.executescript(MAILBOX_SCHEMA_SQL)
+    execute_statements(cur, MAILBOX_SCHEMA_SQL)
     ensure_mailbox_schema_compatibility(cur)
     logger.debug("Schema migration v36: added canonical mailbox state")
+
+
+def _migrate_to_v37(cur: sqlite3.Cursor, *, table_columns: Callable[[sqlite3.Cursor, str], set[str]]) -> None:
+    """Add the index for the model check, and the extractor that finished a message even if it found no entities."""
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vector_chunks_generation ON vector_chunks(embedding_space, model_id, model_revision)"
+    )
+    _add_columns_safe(
+        cur,
+        "email_ingest_state",
+        {"entity_extractor_key": "TEXT DEFAULT ''"},
+        existing=table_columns(cur, "email_ingest_state"),
+    )
+    logger.debug("Schema migration v37: added the vector generation index and the entity extraction marker")

@@ -150,34 +150,32 @@ def _add_candidate_to_group(grouped: dict[str, dict[str, Any]], candidate: dict[
         group["top_uid"] = uid
 
 
-def _email_rows(value: Any) -> list[dict[str, Any]]:
-    """Normalize absent database results to an empty row list."""
-    return value if value else []
-
-
-def _thread_emails_for_group(db: ArchiveDatabase | None, group: dict[str, Any]) -> list[dict[str, Any]]:
-    """Load canonical or inferred thread messages according to the group provenance."""
+def _thread_senders_for_group(
+    db: ArchiveDatabase | None, group: dict[str, Any], cache: dict[tuple[str, str], list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Read canonical or inferred thread senders once per request and group."""
     if not db:
         return []
-    if group["thread_group_source"] == "canonical":
-        return _email_rows(db.queries.get_thread_emails(str(group["conversation_id"] or "")))
-    if group["thread_group_source"] == "inferred":
-        return _email_rows(db.queries.get_inferred_thread_emails(str(group["inferred_thread_id"] or "")))
-    if group["conversation_id"]:
-        return _email_rows(db.queries.get_thread_emails(str(group["conversation_id"] or "")))
-    return []
+    inferred = group["thread_group_source"] == "inferred"
+    identifier = str(group["inferred_thread_id" if inferred else "conversation_id"] or "")
+    key = (str(group["thread_group_source"]), identifier)
+    if key not in cache:
+        cache[key] = db.queries.thread_senders(identifier, inferred=inferred)
+    return cache[key]
 
 
-def _finalize_group(db: ArchiveDatabase | None, group: dict[str, Any]) -> None:
+def _finalize_group(
+    db: ArchiveDatabase | None, group: dict[str, Any], cache: dict[tuple[str, str], list[dict[str, Any]]]
+) -> None:
     """Enrich a conversation group with participants, message count, and date range when thread rows exist."""
-    emails = _thread_emails_for_group(db, group)
-    if not emails:
+    senders = _thread_senders_for_group(db, group, cache)
+    if not senders:
         group["message_count"] = len(group["matched_uids"])
         return
-    group["participants"] = sorted({str(email.get("sender_email") or "") for email in emails if email.get("sender_email")})
-    dates = sorted(str(email.get("date") or "")[:10] for email in emails if email.get("date"))
-    group["message_count"] = len(emails)
-    group["date_range"] = {"first": dates[0], "last": dates[-1]} if dates else {}
+    group["participants"] = sorted(str(row["sender_email"]) for row in senders if row["sender_email"])
+    dates = [str(row[key])[:10] for row in senders for key in ("first_date", "last_date") if row[key]]
+    group["message_count"] = sum(int(row["message_count"]) for row in senders)
+    group["date_range"] = {"first": min(dates), "last": max(dates)} if dates else {}
 
 
 def _conversation_group_summaries(
@@ -185,13 +183,14 @@ def _conversation_group_summaries(
     *,
     candidates: list[dict[str, Any]],
     attachment_candidates: list[dict[str, Any]],
+    thread_cache: dict[tuple[str, str], list[dict[str, Any]]],
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Group ranked evidence into compact conversation summaries before answer rendering."""
     grouped: dict[str, dict[str, Any]] = {}
     for candidate in [*candidates, *attachment_candidates]:
         _add_candidate_to_group(grouped, candidate)
     for group in grouped.values():
-        _finalize_group(db, group)
+        _finalize_group(db, group, thread_cache)
 
     conversation_groups = sorted(grouped.values(), key=lambda item: float(item["top_score"]), reverse=True)
     by_id = {group["thread_group_id"]: group for group in conversation_groups}

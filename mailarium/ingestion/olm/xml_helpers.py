@@ -6,7 +6,7 @@ import logging
 import re
 import zipfile
 from collections.abc import Sequence
-from typing import IO, cast
+from typing import IO
 
 from lxml import etree
 
@@ -51,6 +51,24 @@ def _new_xml_parser() -> etree.XMLParser:
         huge_tree=False,
         recover=False,
     )
+
+
+_RE_ILLEGAL_XML_BYTES = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]+")
+_RE_XML_CHAR_REFERENCE = re.compile(rb"&#(?:x([0-9a-fA-F]+)|([0-9]+));")
+
+
+def _remove_illegal_xml_characters(xml_bytes: bytes) -> bytes:
+    """Drop control bytes and character references that XML 1.0 forbids; keep everything else."""
+    return _RE_XML_CHAR_REFERENCE.sub(_legal_character_reference, _RE_ILLEGAL_XML_BYTES.sub(b"", xml_bytes))
+
+
+def _legal_character_reference(match: re.Match[bytes]) -> bytes:
+    """Return a numeric character reference unchanged, or nothing if it names no XML character."""
+    hexadecimal, decimal = match.groups()
+    digits = (hexadecimal or decimal).lstrip(b"0") or b"0"
+    code = int(digits, 16 if hexadecimal else 10) if len(digits) <= 7 else 0
+    legal = code in {0x9, 0xA, 0xD} or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF
+    return match.group(0) if legal else b""
 
 
 def _read_limited_bytes(stream: IO[bytes], byte_limit: int, chunk_size: int = 64 * 1024) -> bytes:
@@ -160,7 +178,7 @@ def _address_from_children(element: etree._Element) -> tuple[str, str]:
     """Extract a display name and email from older child-element OLM records."""
     name = ""
     email_addr = ""
-    for child in element:
+    for child in element.iterchildren("*"):
         child_tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
         child_tag_lower = child_tag.lower()
         if "name" in child_tag_lower and child.text and not name:
@@ -202,6 +220,16 @@ def _extract_addresses(root: etree._Element, ns: dict[str, str], tag_name: str) 
 
 # ── Attachment Extraction ─────────────────────────────────────
 
+_MAX_STORED_INT = 2**63 - 1
+
+
+def _parse_stored_int(value: str) -> int:
+    """Parse an integer field; values outside SQLite's 64-bit range are never valid and count as 0."""
+    from mailarium.model.rfc2822 import parse_int
+
+    number = parse_int(value)
+    return number if abs(number) <= _MAX_STORED_INT else 0
+
 
 def _extract_attachments(root: etree._Element, ns: dict[str, str]) -> tuple[list[str], list[dict]]:
     """Extract attachment info from the email XML.
@@ -227,12 +255,10 @@ def _extract_attachments(root: etree._Element, ns: dict[str, str]) -> tuple[list
 
 def _extract_attachment_info(att: etree._Element, ns: dict[str, str]) -> dict:
     """Extract attachment name, MIME type and size from a messageAttachment element."""
-    from mailarium.model.rfc2822 import parse_int
-
     name = _extract_attachment_field(att, ns, "OPFAttachmentName", attr_hint="name")
     mime_type = _extract_attachment_field(att, ns, "OPFAttachmentContentType", attr_hint="contenttype")
     size_str = _extract_attachment_field(att, ns, "OPFAttachmentContentFileSize", attr_hint="filesize")
-    size = parse_int(size_str) if size_str else 0
+    size = _parse_stored_int(size_str)
     content_id = _extract_attachment_field(att, ns, "OPFAttachmentContentID", attr_hint="contentid")
     return {
         "name": name,
@@ -282,39 +308,6 @@ MAX_ATTACHMENT_BYTES = 20_000_000  # 20MB per attachment
 MAX_ATTACHMENTS_PER_MESSAGE = 100
 MAX_TOTAL_ATTACHMENT_BYTES_PER_MESSAGE = 100_000_000
 _SAFE_ZIP_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
-
-
-def _extract_attachment_contents(
-    xml_bytes: bytes,
-    xml_path: str,
-    zf: zipfile.ZipFile,
-) -> list[tuple[str, bytes]]:
-    """Extract binary content of attachments from OLM.
-
-    OLM stores attachment content in two ways:
-    1. Inline base64 in ``OPFAttachmentContentData`` element
-    2. Relative file path in ``OPFAttachmentURL`` (within the ZIP)
-
-    Returns:
-        List of (filename, content_bytes) tuples.
-    """
-
-    try:
-        root = etree.fromstring(xml_bytes, parser=_new_xml_parser())
-    except etree.XMLSyntaxError as exc:
-        logger.warning("Failed to parse attachment XML %s: %s", xml_path, exc)
-        return []
-
-    ns = _detect_namespace(root)
-    payloads = _extract_attachment_payloads(root, ns, xml_path, zf)
-    return [
-        (
-            str(payload.get("name") or ""),
-            bytes(cast(bytes | bytearray, payload.get("content") or b"")),
-        )
-        for payload in payloads
-        if payload.get("content") is not None and str(payload.get("name") or "")
-    ]
 
 
 def _extract_attachment_payloads(
@@ -484,9 +477,9 @@ def _parse_references(raw: str) -> list[str]:
     if not raw or not raw.strip():
         return []
     # Extract all angle-bracketed IDs, then collect bare IDs from remaining text
-    bracketed = re.findall(r"<([^>]+)>", raw)
+    bracketed = re.findall(r"<([^<>]+)>", raw)
     # Remove bracketed tokens so we can find any bare IDs left over
-    remainder = re.sub(r"<[^>]+>", "", raw)
+    remainder = re.sub(r"<[^<>]+>", "", raw)
     bare = [tok.strip() for tok in remainder.split() if "@" in tok]
     # Preserve order: bracketed first (they appear in-place), then bare leftovers
     seen: set[str] = set()
@@ -507,7 +500,7 @@ def _extract_categories(root: etree._Element, ns: dict[str, str]) -> list[str]:
     if container is None:
         return []
     categories: list[str] = []
-    for child in container:
+    for child in container.iterchildren("*"):
         text = child.text
         if text and text.strip():
             categories.append(text.strip())
@@ -520,7 +513,7 @@ def _extract_meeting_data(root: etree._Element, ns: dict[str, str]) -> dict:
     if container is None:
         return {}
     data: dict = {}
-    for child in container:
+    for child in container.iterchildren("*"):
         tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
         if child.text and child.text.strip():
             data[tag] = child.text.strip()
@@ -533,14 +526,14 @@ def _extract_exchange_smart_links(root: etree._Element, ns: dict[str, str]) -> l
     if container is None:
         return []
     links: list[dict] = []
-    for child in container:
+    for child in container.iterchildren("*"):
         link: dict = {}
         for attr_name, attr_value in child.attrib.items():
             link[attr_name] = attr_value
         if child.text and child.text.strip():
             link["url"] = child.text.strip()
         # Also check child elements
-        for sub in child:
+        for sub in child.iterchildren("*"):
             tag = sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag
             if sub.text and sub.text.strip():
                 link[tag] = sub.text.strip()
@@ -559,7 +552,7 @@ def _extract_exchange_list(
     if container is None:
         return []
     items: list[str] = []
-    for child in container:
+    for child in container.iterchildren("*"):
         if child.text and child.text.strip():
             items.append(child.text.strip())
     return items
@@ -571,11 +564,11 @@ def _extract_exchange_meetings(root: etree._Element, ns: dict[str, str]) -> list
     if container is None:
         return []
     meetings: list[dict] = []
-    for child in container:
+    for child in container.iterchildren("*"):
         meeting: dict = {}
         for attr_name, attr_value in child.attrib.items():
             meeting[attr_name] = attr_value
-        for sub in child:
+        for sub in child.iterchildren("*"):
             tag = sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag
             if sub.text and sub.text.strip():
                 meeting[tag] = sub.text.strip()

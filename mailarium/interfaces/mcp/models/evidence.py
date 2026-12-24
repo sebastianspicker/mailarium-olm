@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 
-from .base import PlainInput, StrictInput, _validate_output_path
+from .base import MAX_OFFSET, PlainInput, StrictInput, _default_output_path, _validate_output_path
 
 # ── Evidence Management Inputs ──────────────────────────────
 
@@ -25,7 +25,10 @@ class EvidenceAddInput(StrictInput):
     )
     key_quote: str = Field(
         ...,
-        description=("Exact quote from the email body that constitutes evidence. Must appear verbatim in the email text."),
+        description=(
+            "Exact quote from the email's subject or body text that constitutes evidence. It is verified only when it "
+            "appears there literally, with the same case, punctuation and numbers."
+        ),
         min_length=1,
     )
     summary: str = Field(
@@ -61,8 +64,10 @@ class EvidenceUpdateInput(StrictInput):
         min_length=1,
         max_length=80,
     )
-    key_quote: str | None = Field(default=None, description="New exact quote from the email body.")
-    summary: str | None = Field(default=None, description="New summary of why this is evidence.")
+    key_quote: str | None = Field(
+        default=None, description="New exact quote from the email's subject or body text.", min_length=1
+    )
+    summary: str | None = Field(default=None, description="New summary of why this is evidence.", min_length=1)
     relevance: int | None = Field(default=None, ge=1, le=5, description="New relevance rating (1-5).")
     notes: str | None = Field(default=None, description="New notes for the analyst.")
 
@@ -93,8 +98,8 @@ class EvidenceExportInput(StrictInput):
     """Input for exporting the evidence report."""
 
     output_path: str = Field(
-        default="private/exports/evidence_report.html",
-        description="Output file path for the evidence report.",
+        default_factory=lambda: _default_output_path("evidence_report", ".html"),
+        description="Output file path for the evidence report. Default: a timestamped name below the output root.",
     )
     format: Literal["html", "csv", "pdf"] = Field(
         default="html",
@@ -153,11 +158,18 @@ class EvidenceQueryInput(PlainInput):
         description="Filter to evidence from a specific email.",
     )
     limit: int = Field(default=25, ge=1, le=200, description="Max evidence items to return.")
-    offset: int = Field(default=0, ge=0, description="Pagination offset for list/timeline modes.")
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET, description="Pagination offset.")
     include_quotes: bool = Field(
         default=False,
         description="Include full key_quote text. Default: compact mode with 80-char preview.",
     )
+
+    @model_validator(mode="after")
+    def search_has_no_email_filter(self):
+        """Reject a filter that the evidence text search cannot apply."""
+        if self.query and self.email_uid:
+            raise ValueError("query cannot be combined with email_uid; omit one of them.")
+        return self
 
 
 class EvidenceOverviewInput(PlainInput):
@@ -247,8 +259,8 @@ class EmailDossierInput(StrictInput):
         description="If true, return counts and scope only (no file generated).",
     )
     output_path: str = Field(
-        default="private/exports/dossier.html",
-        description="File path for the generated dossier.",
+        default_factory=lambda: _default_output_path("dossier", ".html"),
+        description="File path for the generated dossier. Default: a timestamped name below the output root.",
     )
     format: Literal["html", "pdf"] = Field(
         default="html",

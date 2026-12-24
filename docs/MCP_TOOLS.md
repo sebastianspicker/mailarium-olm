@@ -27,8 +27,8 @@ Use absolute paths in an MCP client configuration:
 ```
 
 Pass `--vector-index-path` and `--sqlite-path` only when process-local archive
-overrides are required. The server holds an instance lock for its configured
-archive runtime.
+overrides are required. The server holds an instance lock in the folder of its
+SQLite archive: a second server for any archive in the same folder is refused.
 
 ## Tool groups
 
@@ -43,7 +43,15 @@ archive runtime.
 Use `email_search_structured` to find candidates, then
 `email_deep_context` or `email_answer_context` for stronger source context.
 Use evidence tools to retain exact, reviewable material rather than treating a
-ranking score as proof.
+ranking score as proof. `evidence_add` marks a quote as verified only when it
+occurs literally in the subject or body text of its message. `evidence_verify`
+repeats that check and reports every changed flag. `email_provenance` returns
+`ingestion_run: null` with a reason when no run is recorded, and lists the
+mailbox items an Exchange message came from.
+
+A response over the size cap is shortened: the largest lists, then the largest
+texts, with each one named in `_truncated` or `_also_truncated`. From a cap of
+500 characters on, every top-level key is kept.
 
 Thread tools that take a `conversation_id` also accept an inferred thread id,
 which is how archives without Exchange conversation ids (IMAP/POP accounts)

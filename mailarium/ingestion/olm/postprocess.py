@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from mailarium.ingestion.olm.xml_helpers import _parse_references
 from mailarium.model.conversation_segments import ConversationSegment, extract_segments
-from mailarium.model.message import classify_message_type
+from mailarium.model.message import MISSING_SUBJECT, classify_message_type
 from mailarium.model.reply_context import extract_reply_context
 from mailarium.model.rfc2822 import (
     decode_mime_words,
@@ -187,7 +187,7 @@ def _normalize_part_headers(parts: ParsedEmailParts) -> None:
     parts.sender_email = parts.sender_email.strip().lower() if parts.sender_email else ""
 
     if not parts.subject:
-        parts.subject = "(no subject)"
+        parts.subject = MISSING_SUBJECT
 
 
 def derive_email_enrichments(parts: ParsedEmailParts, source_path: str) -> ParsedEmailEnrichments:

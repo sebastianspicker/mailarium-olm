@@ -6,7 +6,9 @@ import argparse
 import sys
 from typing import TYPE_CHECKING
 
-from mailarium.interfaces.cli.console import print_rich_or_plain, rich_text
+from mailarium.archive.repositories.custody import ExportNotLoggedError
+from mailarium.interfaces.cli.commands.export import resolve_email_uid
+from mailarium.interfaces.cli.console import make_console, rich_text
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -17,8 +19,24 @@ def run(args: argparse.Namespace, dependencies: CliDependencies) -> None:
     """Handle `evidence` subcommand."""
     db = dependencies.archive_database
     action = getattr(args, "evidence_action", None)
+    try:
+        _run_action(db, action, args)
+    except ExportNotLoggedError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
+
+def _run_action(db: ArchiveDatabase, action: str | None, args: argparse.Namespace) -> None:
+    """Dispatch one evidence action."""
     if action == "list":
-        run_evidence_list(db, getattr(args, "category", None), getattr(args, "min_relevance", None))
+        run_evidence_list(
+            db,
+            getattr(args, "category", None),
+            getattr(args, "min_relevance", None),
+            limit=getattr(args, "limit", 100),
+            offset=getattr(args, "offset", 0),
+        )
     elif action == "export":
         run_evidence_export(
             db,
@@ -46,13 +64,15 @@ def run(args: argparse.Namespace, dependencies: CliDependencies) -> None:
     else:
         print("Usage: mailarium evidence {list,export,stats,verify,dossier,custody,provenance}")
         sys.exit(2)
-    sys.exit(0)
 
 
 def run_evidence_list(
     db: ArchiveDatabase,
     category: str | None,
     min_relevance: int | None,
+    *,
+    limit: int = 100,
+    offset: int = 0,
 ) -> None:
     """List evidence items from the database with optional filtering.
 
@@ -60,66 +80,63 @@ def run_evidence_list(
         db: The runtime-owned ArchiveDatabase instance.
         category: Optional filter for evidence category.
         min_relevance: Optional minimum relevance score threshold.
+        limit: Maximum number of items shown.
+        offset: Number of matching items skipped, oldest first.
     """
-    result = db.evidence.list_evidence(category=category, min_relevance=min_relevance)
+    result = db.evidence.list_evidence(category=category, min_relevance=min_relevance, limit=limit, offset=offset)
     items = result["items"]
     total = result["total"]
+    if not items and total:
+        print(f"No items at offset {offset}; {total} match.")
+        return
     if not items:
-        print_rich_or_plain(
-            rich=lambda c: (
-                c.print("[yellow]No evidence items found.[/]"),
-                c.print("[dim]Use the evidence_add MCP tool from your MCP client to start collecting evidence.[/]"),
-            ),
-            plain=lambda: print("No evidence items found."),
-        )
+        console = make_console()
+        console.print("[yellow]No evidence items found.[/]")
+        console.print("[dim]Use the evidence_add MCP tool from your MCP client to start collecting evidence.[/]")
         return
 
-    try:
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.table import Table
+    from rich.panel import Panel
+    from rich.table import Table
 
-        console = Console()
-        verified_count = sum(1 for i in items if i.get("verified"))
-        unverified_count = len(items) - verified_count
-        console.print(
-            Panel(
-                f"  [bold]{total}[/] total items  |  "
-                f"[green bold]{verified_count}[/] verified  |  "
-                f"[yellow]{unverified_count}[/] unverified",
-                title="[bold]Evidence Collection[/]",
-                border_style="blue",
-            )
+    console = make_console()
+    stats = db.evidence.evidence_stats(category=category, min_relevance=min_relevance)
+    verified_count = stats["verified"]
+    unverified_count = stats["unverified"]
+    console.print(
+        Panel(
+            f"  [bold]{total}[/] total items  |  "
+            f"[green bold]{verified_count}[/] verified  |  "
+            f"[yellow]{unverified_count}[/] unverified",
+            title="[bold]Evidence Collection[/]",
+            border_style="blue",
         )
+    )
 
-        table = Table(border_style="dim", show_lines=True)
-        table.add_column("ID", style="dim", width=5, justify="right")
-        table.add_column("Date", width=10)
-        table.add_column("Status", width=8, justify="center")
-        table.add_column("Relevance", width=10, justify="center")
-        table.add_column("Category", width=16)
-        table.add_column("Sender", width=22)
-        table.add_column("Subject", width=25)
-        table.add_column("Quote Preview", min_width=30)
+    table = Table(border_style="dim", show_lines=True)
+    table.add_column("ID", style="dim", width=5, justify="right")
+    table.add_column("Date", width=10)
+    table.add_column("Status", width=8, justify="center")
+    table.add_column("Relevance", width=10, justify="center")
+    table.add_column("Category", width=16)
+    table.add_column("Sender", width=22)
+    table.add_column("Subject", width=25)
+    table.add_column("Quote Preview", min_width=30)
 
-        category_styles = {
-            "fact": "blue",
-            "decision": "bold cyan",
-            "action_item": "bold green",
-            "commitment": "green",
-            "contradiction": "yellow",
-            "risk": "bold red",
-            "requirement": "magenta",
-            "general": "dim",
-        }
+    category_styles = {
+        "fact": "blue",
+        "decision": "bold cyan",
+        "action_item": "bold green",
+        "commitment": "green",
+        "contradiction": "yellow",
+        "risk": "bold red",
+        "requirement": "magenta",
+        "general": "dim",
+    }
 
-        for item in items:
-            table.add_row(*_rich_evidence_row(item, category_styles))
-        console.print(table)
-    except ImportError:
-        print(f"\nEvidence items ({total} total):\n")
-        for item in items:
-            _print_plain_evidence_row(item)
+    for item in items:
+        table.add_row(*_rich_evidence_row(item, category_styles))
+    console.print(table)
+    console.print(f"Showing {offset + 1}–{offset + len(items)} of {total}. Use --limit and --offset for the others.")
 
 
 def _rich_evidence_row(item: dict, category_styles: dict[str, str]) -> tuple[str, ...]:
@@ -139,19 +156,6 @@ def _rich_evidence_row(item: dict, category_styles: dict[str, str]) -> tuple[str
         rich_text(str(item.get("subject", ""))[:25]),
         f'[dim italic]"{rich_text(preview)}"[/]',
     )
-
-
-def _print_plain_evidence_row(item: dict) -> None:
-    """Render plain evidence row in the stable presentation expected by evidence CLI rendering."""
-    verified = "VERIFIED" if item.get("verified") else "PENDING"
-    sender = item.get("sender_name") or item.get("sender_email", "?")
-    quote = str(item.get("key_quote", ""))
-    preview = quote[:60] + ("..." if len(quote) > 60 else "")
-    print(
-        f"  [{item['id']:>4}] {str(item.get('date', ''))[:10]}  [{verified:<8}] "
-        f"{'*' * item.get('relevance', 0):<5}  {item.get('category', ''):<20}  {sender}"
-    )
-    print(f'         "{preview}"')
 
 
 def run_evidence_export(
@@ -192,24 +196,17 @@ def run_evidence_stats(db: ArchiveDatabase) -> None:
     """
     stats = db.evidence.evidence_stats()
 
-    try:
-        _render_evidence_stats(stats)
-    except ImportError:
-        print_rich_or_plain(
-            rich=lambda c: c.print_json(data=stats),
-            plain=lambda: print(__import__("json").dumps(stats, indent=2)),
-        )
+    _render_evidence_stats(stats)
 
 
 def _render_evidence_stats(stats: dict) -> None:
-    """Render evidence statistics with Rich when it is available."""
-    from rich.console import Console
+    """Render evidence statistics with Rich."""
     from rich.panel import Panel
 
-    console = Console()
+    console = make_console()
     console.print(Panel(_evidence_stats_summary(stats), title="[bold]Evidence Statistics[/]", border_style="blue"))
     _render_relevance_stats(console, stats.get("by_relevance", {}))
-    _render_category_stats(console, stats.get("categories", []))
+    _render_category_stats(console, stats.get("by_category", []))
 
 
 def _evidence_stats_summary(stats: dict) -> str:
@@ -288,51 +285,56 @@ def _category_pairs(categories) -> list[tuple[object, int]]:
 
 
 def run_evidence_verify(db: ArchiveDatabase) -> None:
-    """Verify evidence quotes against source emails in the database.
+    """Verify evidence quotes against the subject or body text of their source emails.
 
     Args:
         db: The runtime-owned ArchiveDatabase instance.
     """
     result = db.evidence.verify_evidence_quotes()
 
-    try:
-        _render_evidence_verification(result)
-    except ImportError:
-        _print_evidence_verification_fallback(result)
+    _render_evidence_verification(result)
 
 
 def _render_evidence_verification(result: dict) -> None:
-    """Render evidence-verification results with Rich when it is available."""
-    from rich.console import Console
+    """Render evidence-verification results with Rich."""
     from rich.panel import Panel
 
-    console = Console()
-    verified = result.get("verified", 0)
-    failed = result.get("failed", 0)
-    status_style = "green" if failed == 0 else "yellow"
+    console = make_console()
+    status, status_style = _evidence_verification_status(result)
     console.print(
         Panel(
-            _evidence_verification_summary(verified, failed),
-            title=_evidence_verification_title(failed, status_style),
+            _evidence_verification_summary(result),
+            title=f"[bold]Quote Verification [{status_style}]{status}[/{status_style}][/]",
             border_style=status_style,
         )
     )
-    _render_evidence_verification_failures(console, result.get("failures", []))
+    _render_evidence_verification_failures(console, result["failures"])
 
 
-def _evidence_verification_summary(verified: int, failed: int) -> str:
-    """Return the stable Rich verification summary line."""
-    return (
-        f"  [bold]{verified + failed}[/] quotes checked  |  "
-        f"[green bold]{verified}[/] verified  |  "
-        f"[{'red bold' if failed else 'dim'}]{failed}[/] failed"
-    )
+def _evidence_verification_status(result: dict) -> tuple[str, str]:
+    """Return the verdict and its style: PASSED only when every quote was found literally and no hash differs."""
+    if not result["total"]:
+        return "NOTHING TO CHECK", "dim"
+    passed = result["verified"] == result["total"] and not result["hash_mismatches"]
+    return ("PASSED", "green") if passed else ("ISSUES FOUND", "yellow")
 
 
-def _evidence_verification_title(failed: int, status_style: str) -> str:
-    """Return the stable Rich verification panel title."""
-    status = "PASSED" if failed == 0 else "ISSUES FOUND"
-    return f"[bold]Quote Verification [{status_style}]{status}[/{status_style}][/]"
+def _evidence_verification_summary(result: dict) -> str:
+    """Return every count of the check and the evidence whose stored status changed."""
+    parts = [f"  [bold]{result['total']}[/] quotes checked", f"[green bold]{result['verified']}[/] verified"]
+    for key, label in (("near_exact", "similar only"), ("failed", "failed"), ("orphaned", "without source text")):
+        parts.append(f"[{'red bold' if result[key] else 'dim'}]{result[key]}[/] {label}")
+    summary = "  |  ".join(parts)
+    for new, label in ((1, "Now verified"), (0, "No longer verified")):
+        ids = ", ".join(str(change["evidence_id"]) for change in result["changed"] if change["new"] == new)
+        if ids:
+            summary += f"\n  {label}: {ids}"
+    if result["hash_mismatches"]:
+        ids = ", ".join(str(evidence_id) for evidence_id in result["hash_mismatches"])
+        summary += f"\n  [red bold]Changed outside the evidence commands (content hash differs):[/] {ids}"
+    if result["hash_missing"]:
+        summary += f"\n  Stored without a content hash: {len(result['hash_missing'])}"
+    return summary
 
 
 def _render_evidence_verification_failures(console, failures) -> None:
@@ -342,33 +344,23 @@ def _render_evidence_verification_failures(console, failures) -> None:
 
     from rich.table import Table
 
-    table = Table(title="[bold red]Failed Verifications[/]", border_style="red", show_lines=True)
+    table = Table(title="[bold red]Quotes Not Verified[/]", border_style="red", show_lines=True)
     table.add_column("Evidence ID", width=12, justify="right")
     table.add_column("Email UID", width=14, style="dim")
+    table.add_column("Reason", width=24)
     table.add_column("Quote Preview", min_width=40)
     for failure in failures:
         table.add_row(
             rich_text(failure.get("evidence_id", "?")),
             rich_text(str(failure.get("email_uid", ""))[:12]),
+            rich_text(failure.get("reason", "")),
             f'[italic]"{rich_text(failure.get("key_quote_preview", ""))}"[/]',
         )
     console.print(table)
     console.print(
-        "[dim]  Failed quotes may indicate modified source emails or extraction errors.\n"
-        "  Use evidence_update to correct quotes against the current email body.[/]"
+        "[dim]  A quote that is not verified may point to a changed source email or an extraction error.\n"
+        "  Use evidence_update to correct it against the current subject or body text.[/]"
     )
-
-
-def _print_evidence_verification_fallback(result: dict) -> None:
-    """Print the established plain-text verification result when Rich is unavailable."""
-    print(f"\nVerification complete: {result['verified']} verified, {result['failed']} failed")
-    failures = result.get("failures")
-    if not failures:
-        return
-
-    print("\nFailed quotes:")
-    for failure in failures:
-        print(f'  ID {failure["evidence_id"]}: "{failure["key_quote_preview"]}" (email: {failure["email_uid"][:12]})')
 
 
 def run_dossier(
@@ -388,8 +380,9 @@ def run_dossier(
         min_relevance: Optional minimum relevance score threshold.
     """
     from mailarium.investigation.dossier_generator import DossierGenerator
+    from mailarium.investigation.network_analysis import CommunicationNetwork
 
-    gen = DossierGenerator(db)
+    gen = DossierGenerator(db, network=CommunicationNetwork(db))
     result = gen.generate_file(
         output_path=output_path,
         fmt=fmt,
@@ -398,6 +391,8 @@ def run_dossier(
     )
     print(f"Dossier generated: {result['output_path']} ({result['evidence_count']} evidence items, {result['format']})")
     print(f"  SHA-256: {result['dossier_hash']}")
+    if result.get("note"):
+        print(f"  Note: {result['note']}")
 
 
 def run_custody_chain(db: ArchiveDatabase) -> None:
@@ -407,55 +402,49 @@ def run_custody_chain(db: ArchiveDatabase) -> None:
         db: The runtime-owned ArchiveDatabase instance.
     """
     events = db.custody.get_custody_chain(limit=100)
+    total = db.custody.custody_event_count()
+    shown = f", the newest {len(events)} are shown" if total > len(events) else ""
     if not events:
-        print_rich_or_plain(
-            rich=lambda c: c.print("[yellow]No custody events recorded.[/]"),
-            plain=lambda: print("No custody events recorded."),
-        )
+        make_console().print("[yellow]No custody events recorded.[/]")
         return
 
-    try:
-        from rich.console import Console
-        from rich.panel import Panel
-        from rich.table import Table
+    from rich.panel import Panel
+    from rich.table import Table
 
-        console = Console()
-        console.print(
-            Panel(
-                f"  [bold]{len(events)}[/] custody events recorded\n"
-                f"  [dim]Chain-of-custody tracking provides a forensically defensible\n"
-                f"  audit trail of all evidence handling operations.[/]",
-                title="[bold]Chain-of-Custody Audit Trail[/]",
-                border_style="blue",
-            )
+    console = make_console()
+    console.print(
+        Panel(
+            f"  [bold]{total}[/] custody events recorded{shown}\n"
+            f"  [dim]The log records each time evidence is added, changed, removed,\n"
+            f"  checked or exported. It is an ordinary database table and is\n"
+            f"  not protected against later changes.[/]",
+            title="[bold]Chain-of-Custody Audit Trail[/]",
+            border_style="blue",
         )
+    )
 
-        action_styles = {
-            "evidence_add": "green",
-            "evidence_update": "yellow",
-            "evidence_remove": "red",
-            "verify": "cyan",
-            "export": "cyan",
-            "dossier_generate": "magenta",
-            "ingest_start": "blue",
-            "ingest_failed": "red",
-        }
+    action_styles = {
+        "evidence_add": "green",
+        "evidence_update": "yellow",
+        "evidence_remove": "red",
+        "verify": "cyan",
+        "export": "cyan",
+        "dossier_generate": "magenta",
+        "ingest_start": "blue",
+        "ingest_failed": "red",
+    }
 
-        table = Table(border_style="dim", show_lines=True)
-        table.add_column("Timestamp (UTC)", width=20)
-        table.add_column("Action", width=22)
-        table.add_column("Actor", width=12)
-        table.add_column("Target Type", width=14)
-        table.add_column("Target ID", width=14)
-        table.add_column("SHA-256 (prefix)", width=20, style="dim")
+    table = Table(border_style="dim", show_lines=True)
+    table.add_column("Timestamp (UTC)", width=20)
+    table.add_column("Action", width=22)
+    table.add_column("Actor", width=12)
+    table.add_column("Target Type", width=14)
+    table.add_column("Target ID", width=14)
+    table.add_column("SHA-256 (prefix)", width=20, style="dim")
 
-        for event in events:
-            table.add_row(*_rich_custody_row(event, action_styles))
-        console.print(table)
-    except ImportError:
-        print(f"\nChain-of-custody audit trail ({len(events)} events):\n")
-        for event in events:
-            _print_plain_custody_row(event)
+    for event in events:
+        table.add_row(*_rich_custody_row(event, action_styles))
+    console.print(table)
 
 
 def _rich_custody_row(event: dict, styles: dict[str, str]) -> tuple[str, ...]:
@@ -474,15 +463,6 @@ def _rich_custody_row(event: dict, styles: dict[str, str]) -> tuple[str, ...]:
     )
 
 
-def _print_plain_custody_row(event: dict) -> None:
-    """Render plain custody row in the stable presentation expected by evidence CLI rendering."""
-    target = f"{event.get('target_type', '')}:{event.get('target_id', '')}" if event.get("target_type") else ""
-    content_hash = event.get("content_hash") or ""
-    hash_display = content_hash[:16] + "..." if content_hash else "--"
-    print(f"  {event['timestamp']}  {event['action']:<22}  {event.get('actor', 'system'):<10}  {target}")
-    print(f"    SHA-256: {hash_display}")
-
-
 def run_provenance(db: ArchiveDatabase, email_uid: str) -> None:
     """Display provenance information for a specific email.
 
@@ -490,25 +470,24 @@ def run_provenance(db: ArchiveDatabase, email_uid: str) -> None:
         db: The runtime-owned ArchiveDatabase instance.
         email_uid: The unique identifier of the email to trace.
     """
+    email_uid = resolve_email_uid(db, email_uid)
     result = db.custody.email_provenance(email_uid)
+    if "error" in result:
+        print(f"Error: {result['error']}")
+        sys.exit(1)
 
-    try:
-        _render_provenance(result, email_uid)
-    except ImportError:
-        print(__import__("json").dumps(result, indent=2, default=str))
+    _render_provenance(result, email_uid)
 
 
 def _render_provenance(result: dict, email_uid: str) -> None:
-    """Render an email provenance result with Rich when it is available."""
-    from rich.console import Console
+    """Render an email provenance result with Rich."""
     from rich.panel import Panel
 
-    console = Console()
+    console = make_console()
     email = result.get("email", {})
-    source = result.get("source", {})
     custody = result.get("custody_events", [])
     console.print(Panel(_provenance_email_details(email, email_uid), title="[bold]Email Provenance[/]", border_style="blue"))
-    _render_provenance_source(console, Panel, source)
+    console.print(Panel(_provenance_source_details(result), title="[bold]Source Tracing[/]", border_style="cyan"))
     _render_provenance_custody(console, custody)
 
 
@@ -522,21 +501,24 @@ def _provenance_email_details(email: dict, email_uid: str) -> str:
     )
 
 
-def _render_provenance_source(console, panel_cls, source: dict) -> None:
-    """Render source tracing only when the provenance result contains it."""
-    if not source:
-        return
-
-    olm_hash = source.get("olm_source_hash", "")
-    ingested_at = source.get("ingested_at", "")
-    console.print(
-        panel_cls(
-            f"  [bold]OLM Source Hash:[/] [dim]{rich_text(olm_hash or 'N/A')}[/]\n"
-            f"  [bold]Ingested At:[/] {rich_text(ingested_at or 'N/A')}",
-            title="[bold]Source Tracing[/]",
-            border_style="cyan",
-        )
-    )
+def _provenance_source_details(result: dict) -> str:
+    """Return the recorded ingestion run, or the reason why none is known, and the mailbox items."""
+    run = result.get("ingestion_run")
+    if run:
+        lines = [
+            f"  [bold]Source File:[/] {rich_text(run.get('olm_path') or 'N/A')}",
+            f"  [bold]OLM Source Hash:[/] [dim]{rich_text(run.get('olm_sha256') or 'N/A')}[/]",
+            f"  [bold]Ingested At:[/] {rich_text(run.get('completed_at') or run.get('started_at') or 'N/A')}",
+        ]
+    else:
+        lines = [f"  [yellow]{rich_text(result.get('ingestion_run_note', ''))}[/]"]
+    for source in result.get("mailbox_sources", []):
+        mailbox = source.get("mailbox_address") or source.get("account_id")
+        folder = source.get("folder_name") or source.get("folder_id")
+        deleted = " (no longer found there)" if source.get("is_tombstone") else ""
+        lines.append(f"  [bold]Mailbox:[/] {rich_text(mailbox)}, folder {rich_text(folder)}{deleted}")
+        lines.append(f"  [bold]Mailbox Item:[/] [dim]{rich_text(source.get('remote_item_id'))}[/]")
+    return "\n".join(lines)
 
 
 def _render_provenance_custody(console, custody) -> None:

@@ -6,8 +6,9 @@ import copy
 import json
 import logging
 import threading
-import weakref
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Iterator, Sequence
+from itertools import accumulate, islice
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -19,6 +20,13 @@ if TYPE_CHECKING:
     from mailarium.retrieval.retriever import SearchEngine
 
 logger = logging.getLogger(__name__)
+
+# Size cap from which a shortened response still carries every top-level key.
+MIN_STRUCTURED_JSON_CHARS = 500
+# A mapping with more keys is a collection, such as counts per folder, and is shortened like a list.
+_RECORD_MAX_KEYS = 50
+# Strings up to this length, such as IDs and states, survive even when all other content has to go.
+_SKELETON_STRING_CHARS = 100
 
 
 def _serialize_json(data: Any, *, pretty: bool, **kwargs: Any) -> str:
@@ -92,87 +100,16 @@ def _set_nested_string_field(data: dict[str, Any], path: tuple[str, ...], value:
         cursor[path[-1]] = value
 
 
-def _truncate_largest_string_field(data: dict[str, Any], max_chars: int, **kwargs: Any) -> str | None:
-    """Trim the largest nested string field in *data* until the payload fits."""
-    string_paths = _iter_string_paths(data)
-    if not string_paths:
-        return None
-    path, original_value = max(string_paths, key=lambda item: len(item[1]))
-    if not original_value:
-        return None
-
-    lo, hi = 0, len(original_value)
-    best: str | None = None
-    field_name = ".".join(path)
-    metadata_variants = (
-        lambda mid: {
-            "field": field_name,
-            "shown_chars": mid,
-            "original_chars": len(original_value),
-            "note": "Response trimmed; nested string field compacted to fit limit.",
-        },
-        lambda mid: {
-            "field": field_name,
-            "shown_chars": mid,
-            "original_chars": len(original_value),
-        },
-        lambda _mid: True,
-    )
-    for metadata_factory in metadata_variants:
-        lo, hi = 0, len(original_value)
-        best = None
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            candidate = copy.deepcopy(data)
-            _set_nested_string_field(candidate, path, original_value[:mid])
-            candidate["_truncated"] = metadata_factory(mid)
-            rendered = _serialize_json(candidate, pretty=False, **kwargs)
-            if len(rendered) <= max_chars:
-                best = rendered
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        if best is not None:
-            return best
-    return best
-
-
-def _fallback_truncated_json(
-    max_chars: int,
-    *,
-    snippet: str | None = None,
-    field: str | None = None,
-    original_count: int | None = None,
-    **kwargs: Any,
-) -> str:
+def _fallback_truncated_json(max_chars: int, *, snippet: str, **kwargs: Any) -> str:
     """Return the smallest valid truncated JSON payload that fits the hard cap."""
-    candidates: list[Any] = []
-    if field is not None and original_count is not None:
-        candidates.extend(
-            [
-                {
-                    "results": [],
-                    "_truncated": {
-                        "field": field,
-                        "shown": 0,
-                        "original_count": original_count,
-                        "note": "No items fit.",
-                    },
-                },
-                {"results": [], "_truncated": {"field": field, "shown": 0, "original_count": original_count}},
-            ]
-        )
-    if snippet is not None:
-        for template in (
-            lambda value: {"data": value, "_truncated": True, "note": "Response too large; truncated to fit limit."},
-            lambda value: {"data": value, "_truncated": True},
-        ):
-            rendered = _fit_truncated_snippet(template, snippet, max_chars, **kwargs)
-            if rendered is not None:
-                return rendered
-        candidates.append({"data": "", "_truncated": True})
-    candidates.extend([{"_truncated": True}, [], 0])
-    return _fit_json_candidates(candidates, max_chars, **kwargs)
+    for template in (
+        lambda value: {"data": value, "_truncated": True, "note": "Response too large; truncated to fit limit."},
+        lambda value: {"data": value, "_truncated": True},
+    ):
+        rendered = _fit_truncated_snippet(template, snippet, max_chars, **kwargs)
+        if rendered is not None:
+            return rendered
+    return _fit_json_candidates([{"data": "", "_truncated": True}, {"_truncated": True}, [], 0], max_chars, **kwargs)
 
 
 class ToolDepsProto(Protocol):
@@ -209,6 +146,10 @@ class ToolDepsProto(Protocol):
         """Describe a read-only MCP operation for clients and safety-aware tool dispatch."""
         ...
 
+    def scan_annotations(self, title: str) -> ToolAnnotations:
+        """Describe a read-only operation whose result depends on the scan session."""
+        ...
+
     def write_tool_annotations(self, title: str) -> ToolAnnotations:
         """Describe a mutating MCP operation so clients can surface its side effects."""
         ...
@@ -231,8 +172,13 @@ class ToolDepsProto(Protocol):
 
     DB_UNAVAILABLE: str
 
+    @property
+    def job_lock(self) -> threading.Lock:
+        """Return the lock that admits one ingest or maintenance job at a time."""
+        ...
+
     def sanitize(self, text: str) -> str:
-        """Redact private content before a tool returns text to its caller."""
+        """Strip control characters before a tool returns archive text to its caller."""
         ...
 
 
@@ -247,6 +193,21 @@ async def run_with_db(deps: ToolDepsProto, fn: Callable[[ArchiveDatabase], str])
         # observe one consistent state across several repository calls.
         with db.operation():
             return fn(db)
+
+    return await deps.offload(_run)
+
+
+async def run_exclusive_job(deps: ToolDepsProto, fn: Callable[[], str]) -> str:
+    """Offload an ingest or maintenance job, refusing it while another one is running."""
+
+    def _run() -> str:
+        lock = getattr(deps, "job_lock", None) or threading.Lock()
+        if not lock.acquire(blocking=False):
+            return json_error("Another ingest or maintenance job is running")
+        try:
+            return fn()
+        finally:
+            lock.release()
 
     return await deps.offload(_run)
 
@@ -275,8 +236,10 @@ def json_response(data: Any, *, max_chars: int | None = None, **kwargs: Any) -> 
     """Standardized JSON serialization with optional size guard.
 
     If the serialized JSON exceeds *max_chars* (default from
-    ``mcp_max_json_response_chars`` setting), the largest top-level list
-    is trimmed to fit and a ``_truncated`` metadata key is added.
+    ``mcp_max_json_response_chars`` setting), the largest top-level lists and
+    then the largest strings are shortened. The first shortened field is
+    described in ``_truncated``, further ones in ``_also_truncated``. From
+    ``MIN_STRUCTURED_JSON_CHARS`` on, every top-level key is kept.
     """
     data = _sanitize_floats(data)
     raw = _serialize_json(data, pretty=True, **kwargs)
@@ -291,73 +254,191 @@ def json_response(data: Any, *, max_chars: int | None = None, **kwargs: Any) -> 
     return raw
 
 
-def _truncate_json(data: Any, raw: str, max_chars: int, **kwargs: Any) -> str:
-    """Trim the largest list in *data* until the JSON fits *max_chars*.
+def scan_response(scan_id: str | None, payload: dict[str, Any], rows: Sequence[Any] | None = None) -> str:
+    """Serialize search ``results`` and mark only the emails that survived every size limit as seen in the scan.
 
-    Works on a shallow copy of *data* so the caller's dict is not mutated.
+    *rows* are the hits before serialization, for callers whose ``results`` may already be shortened.
     """
+    text = json_response(payload)
+    if not scan_id:
+        return text
+    from mailarium.retrieval.scan_session import extract_uid, filter_seen
+
+    response = json.loads(text)
+    returned = response.get("results") or []
+    # An email can fill several rows. While one of them was cut off, the email has to be offered again,
+    # except when that leaves nothing to mark: its rows alone fill a response, and the scan must move on.
+    cut_off = {extract_uid(row) for row in (rows if rows is not None else payload.get("results") or [])[len(returned) :]}
+    complete = [row for row in returned if extract_uid(row) not in cut_off]
+    _new, scan = filter_seen(scan_id, complete or returned)
+    if isinstance(response.get("_scan"), dict):
+        response["_scan"].update(new_count=len(returned), seen_total=scan["seen_total"])
+    return _serialize_json(response, pretty="\n" in text)
+
+
+def _truncate_json(data: Any, raw: str, max_chars: int, **kwargs: Any) -> str:
+    """Shorten *data* until its JSON fits *max_chars*, without mutating the caller's object."""
     if not isinstance(data, dict):
         return _truncate_non_dict(data, raw, max_chars, **kwargs)
 
-    # Work on a copy so we don't mutate the caller's dict
-    data = {**data}
     compact_raw = _serialize_json(data, pretty=False, **kwargs)
     if len(compact_raw) <= max_chars:
         return compact_raw
 
-    # Find the largest list value in the top-level dict
-    largest_key, largest_len = _largest_list(data)
+    # Keep at least one item per list before giving a list up entirely.
+    for keep in (1, 0):
+        shortened, records = _trim_lists(data, max_chars, keep, **kwargs)
+        rendered = _render_truncated(shortened, records, **kwargs)
+        if len(rendered) <= max_chars:
+            return rendered
+        fitted = _trim_strings(shortened, records, max_chars, **kwargs)
+        if fitted is not None:
+            return fitted
+    return _empty_skeleton(data, raw, max_chars, **kwargs)
 
-    if largest_key is None:
-        return _truncate_string_or_fallback(data, raw, max_chars, **kwargs)
-    if largest_len <= 1:
-        if len(compact_raw) <= max_chars:
-            return compact_raw
-        return _truncate_string_or_fallback(data, raw, max_chars, **kwargs)
 
-    # Binary search for how many items fit
-    lo, hi = 0, largest_len
-    original_list = data[largest_key]
-    best = 0
-    best_result: str | None = None
+def _render_truncated(data: dict[str, Any], records: list[dict[str, Any]], **kwargs: Any) -> str:
+    """Serialize *data* with the description of what was shortened."""
+    if not records:
+        return _serialize_json(data, pretty=False, **kwargs)
+    first = dict(records[0])
+    if first.get("shown") == 0:
+        first["note"] = "No items fit."
+    elif "offset" in data:
+        first["note"] = "Response trimmed; use pagination for more."
+    else:
+        first["note"] = "Response trimmed to fit the size limit; narrow the request for more."
+    payload = {**data, "_truncated": first}
+    if records[1:]:
+        payload["_also_truncated"] = records[1:]
+    return _serialize_json(payload, pretty=False, **kwargs)
 
+
+def _largest_fitting_cap(upper: int, fits: Callable[[int], str | None]) -> str | None:
+    """Binary-search the largest per-field size cap whose rendering fits."""
+    lo, hi = 0, upper
+    best: str | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        data[largest_key] = original_list[:mid]
-        data["_truncated"] = {
-            "field": largest_key,
-            "shown": mid,
-            "original_count": largest_len,
-            "note": "No items fit." if mid == 0 else "Response trimmed; use pagination for more.",
-        }
-        candidate = _serialize_json(data, pretty=False, **kwargs)
-        if len(candidate) <= max_chars:
-            best = mid
-            best_result = candidate
-            lo = mid + 1
-        else:
+        rendered = fits(mid)
+        if rendered is None:
             hi = mid - 1
+        else:
+            best = rendered
+            lo = mid + 1
+    return best
 
-    if best_result is None:
-        trimmed_string = _truncate_largest_string_field(data, max_chars, **kwargs)
-        if trimmed_string is not None:
-            return trimmed_string
-        return _fallback_truncated_json(
-            max_chars,
-            snippet=raw[:max_chars],
-            field=largest_key,
-            original_count=largest_len,
-            **kwargs,
-        )
 
-    logger.debug(
-        "json_response truncated %s from %d to %d items (%d chars)",
-        largest_key,
-        largest_len,
-        best,
-        len(best_result),
-    )
-    return best_result
+def _iter_collections(data: dict[str, Any], path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], list[Any] | dict]]:
+    """Yield every list, and every mapping with too many keys to be a record, that is not inside another one."""
+    for key, value in data.items():
+        if isinstance(value, list) or (isinstance(value, dict) and len(value) > _RECORD_MAX_KEYS):
+            yield (*path, key), value
+        elif isinstance(value, dict):
+            yield from _iter_collections(value, (*path, key))
+
+
+def _entries(collection: list[Any] | dict) -> Iterator[Any]:
+    """Iterate over list items or one-key mappings."""
+    return iter(collection) if isinstance(collection, list) else ({key: value} for key, value in collection.items())
+
+
+def _head(collection: list[Any] | dict, count: int) -> list[Any] | dict:
+    """Return the first *count* entries of a list or mapping."""
+    return collection[:count] if isinstance(collection, list) else dict(islice(collection.items(), count))
+
+
+def _with_value(data: dict[str, Any], path: tuple[str, ...], value: Any) -> dict[str, Any]:
+    """Return a copy of *data* with one nested value replaced; only the mappings on the way are copied."""
+    key = path[0]
+    return {**data, key: value if len(path) == 1 else _with_value(data[key], path[1:], value)}
+
+
+def _trim_lists(data: dict[str, Any], max_chars: int, keep: int, **kwargs: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Shorten the lists and large mappings with the largest serialized size first, down to *keep* entries."""
+    collections = {path: value for path, value in _iter_collections(data) if len(value) > keep}
+    sizes = {
+        path: list(accumulate(len(_serialize_json(item, pretty=False, **kwargs)) + 1 for item in _entries(value)))
+        for path, value in collections.items()
+    }
+    order = sorted(sizes, key=lambda path: sizes[path][-1], reverse=True)
+
+    def build(cap: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        shortened = dict(data)
+        records: list[dict[str, Any]] = []
+        for path in order:
+            total = len(collections[path])
+            shown = max(keep, bisect_right(sizes[path], cap))
+            if shown < total:
+                shortened = _with_value(shortened, path, _head(collections[path], shown))
+                records.append({"field": ".".join(map(str, path)), "shown": shown, "original_count": total})
+                _follow_trim(shortened, path, shown, total)
+        return shortened, records
+
+    def fits(cap: int) -> str | None:
+        rendered = _render_truncated(*build(cap), **kwargs)
+        return str(cap) if len(rendered) <= max_chars else None
+
+    cap = _largest_fitting_cap(max((sizes[path][-1] for path in order), default=0), fits)
+    return build(int(cap or 0))
+
+
+def _follow_trim(shortened: dict[str, Any], path: tuple[str, ...], shown: int, total: int) -> None:
+    """Keep the counts and flags beside a shortened list true; the mappings on its path are already copies."""
+    parent = shortened
+    for key in path[:-1]:
+        parent = parent[key]
+    if parent.get("count") == total:
+        parent["count"] = shown
+    if parent.get("returned_count") == total:
+        parent["returned_count"] = shown
+        omitted = parent["omitted_count"] = int(parent.get("omitted_count") or 0) + total - shown
+        parent["truncation_note"] = f"{omitted} more result(s) omitted - narrow your search or use email_deep_context"
+    for container in (shortened, parent):
+        for flag in ("truncated", "results_truncated"):
+            if isinstance(container.get(flag), bool):
+                container[flag] = True
+
+
+def _trim_strings(data: dict[str, Any], records: list[dict[str, Any]], max_chars: int, **kwargs: Any) -> str | None:
+    """Shorten the largest nested string fields first until the payload fits."""
+    paths = [(path, value) for path, value in _iter_string_paths(data) if value]
+    paths.sort(key=lambda item: len(item[1]), reverse=True)
+
+    def fits(cap: int) -> str | None:
+        shortened = copy.deepcopy(data)
+        trimmed = list(records)
+        for path, value in paths:
+            if len(value) > cap:
+                _set_nested_string_field(shortened, path, value[:cap])
+                trimmed.append({"field": ".".join(path), "shown_chars": cap, "original_chars": len(value)})
+        rendered = _render_truncated(shortened, trimmed, **kwargs)
+        return rendered if len(rendered) <= max_chars else None
+
+    return _largest_fitting_cap(len(paths[0][1]), fits) if paths else None
+
+
+def _empty_skeleton(data: dict[str, Any], raw: str, max_chars: int, **kwargs: Any) -> str:
+    """Keep every top-level key and short value; name each container and long string that had to be emptied."""
+    skeleton = dict(data)
+    records: list[dict[str, Any]] = []
+    for key, value in data.items():
+        if isinstance(value, list | dict) and value:
+            skeleton[key] = type(value)()
+            records.append({"field": key, "shown": 0, "original_count": len(value)})
+            _follow_trim(skeleton, (key,), 0, len(value))
+        elif isinstance(value, str) and len(value) > _SKELETON_STRING_CHARS:
+            skeleton[key] = ""
+            records.append({"field": key, "shown_chars": 0, "original_chars": len(value)})
+    records.sort(key=lambda record: record.get("original_count", 0), reverse=True)
+    for payload in (records, records[:1]):
+        rendered = _render_truncated(skeleton, payload, **kwargs)
+        if payload and len(rendered) <= max_chars:
+            return rendered
+    rendered = _serialize_json({**skeleton, "_truncated": True}, pretty=False, **kwargs)
+    if len(rendered) <= max_chars:
+        return rendered
+    return _fallback_truncated_json(max_chars, snippet=raw[:max_chars], **kwargs)
 
 
 def _truncate_non_dict(data: Any, raw: str, max_chars: int, **kwargs: Any) -> str:
@@ -369,34 +450,29 @@ def _truncate_non_dict(data: Any, raw: str, max_chars: int, **kwargs: Any) -> st
     return _fallback_truncated_json(max_chars, snippet=raw[:max_chars], **kwargs)
 
 
-def _largest_list(data: dict[str, Any]) -> tuple[str | None, int]:
-    """Identify the largest top-level list so response compaction removes the highest-volume field first."""
-    lists = ((key, len(value)) for key, value in data.items() if isinstance(value, list))
-    return max(lists, key=lambda item: item[1], default=(None, 0))
-
-
-def _truncate_string_or_fallback(data: dict[str, Any], raw: str, max_chars: int, **kwargs: Any) -> str:
-    """Trim the largest string field when possible, otherwise emit the bounded fallback envelope."""
-    trimmed = _truncate_largest_string_field(data, max_chars, **kwargs)
-    return trimmed or _fallback_truncated_json(max_chars, snippet=raw[:max_chars], **kwargs)
-
-
 def json_error(message: str) -> str:
     """Serialize an error in the ``{\"error\": message, \"success\": false}`` JSON envelope."""
     return json.dumps({"error": message, "success": False})
 
 
 _network_lock = threading.Lock()
-_comm_network_cache: weakref.WeakKeyDictionary[ArchiveDatabase, tuple[tuple[int, int], CommunicationNetwork]] = (
-    weakref.WeakKeyDictionary()
-)
+
+
+def _cached_network(db: ArchiveDatabase, revision: tuple[int, int]) -> CommunicationNetwork | None:
+    """Return the archive's network if it was built from this revision.
+
+    The entry lives on the archive object itself: the network refers back to the
+    archive, so any outside cache holding it would keep a closed archive alive.
+    """
+    entry = vars(db).get("_communication_network")
+    return entry[1] if entry and entry[0] == revision else None
 
 
 async def run_with_network(deps: ToolDepsProto, fn: Callable[..., str]) -> str:
     """Offload ``fn(db, network)`` with DB guard and cached CommunicationNetwork.
 
     Thread-safe: uses ``_network_lock`` to prevent concurrent threads from
-    both creating a ``CommunicationNetwork`` when ``_comm_network_cache`` has
+    both creating a ``CommunicationNetwork`` when there is
     no entry for the archive yet.  The lock only contends during the one-time initialization;
     subsequent calls see the cached instance immediately.
     """
@@ -406,13 +482,11 @@ async def run_with_network(deps: ToolDepsProto, fn: Callable[..., str]) -> str:
         if not db:
             return deps.DB_UNAVAILABLE
         revision = db.change_revision()
-        entry = _comm_network_cache.get(db)
-        net = entry[1] if entry and entry[0] == revision else None
+        net = _cached_network(db, revision)
         if net is None:
             with _network_lock:
                 # Double-check under lock - another thread may have created it.
-                entry = _comm_network_cache.get(db)
-                net = entry[1] if entry and entry[0] == revision else None
+                net = _cached_network(db, revision)
                 if net is None:
                     from mailarium.investigation.network_analysis import CommunicationNetwork
 
@@ -420,7 +494,7 @@ async def run_with_network(deps: ToolDepsProto, fn: Callable[..., str]) -> str:
                         net = CommunicationNetwork(db)
                     except Exception as exc:
                         return json_error(f"Network analysis unavailable: {type(exc).__name__}")
-                    _comm_network_cache[db] = (revision, net)
+                    vars(db)["_communication_network"] = (revision, net)
         return fn(db, net)
 
     return await deps.offload(_run)

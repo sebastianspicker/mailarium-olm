@@ -19,8 +19,6 @@ class AnswerContextRuntime:
 
     deps: AnswerContextDependencies
     params: AnswerContextRequest
-    preloaded_results: list[Any] | None = None
-    preloaded_evidence_rows: list[dict[str, Any]] | None = None
     settings: Any = None
     retriever: Any = None
     db: ArchiveDatabase | None = None
@@ -33,12 +31,15 @@ class AnswerContextRuntime:
     retrieval_context: dict[str, Any] = field(default_factory=dict)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     attachment_candidates: list[dict[str, Any]] = field(default_factory=list)
+    full_candidates: list[dict[str, Any]] = field(default_factory=list)
+    full_attachment_candidates: list[dict[str, Any]] = field(default_factory=list)
     deduped_body: int = 0
     deduped_attachments: int = 0
     full_map: dict[str, Any] = field(default_factory=dict)
     segments_by_uid: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     candidate_data: Any = None
     conversation_groups: list[dict[str, Any]] = field(default_factory=list)
+    thread_cache: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
     answer_quality: dict[str, Any] = field(default_factory=dict)
     timeline: dict[str, Any] = field(default_factory=dict)
     answer_policy: dict[str, Any] = field(default_factory=dict)

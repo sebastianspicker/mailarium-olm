@@ -71,9 +71,9 @@ Where in the code:
 
 | Component | Responsibility |
 | --- | --- |
-| `mailarium/platform/` | Dependency leaf. `settings.py` holds all Mailarium-owned configuration, runtime profiles, and environment parsing helpers; `repo_paths.py` resolves runtime, output, and local-read roots; `validation.py` and `sanitization.py` hold input checks and output sanitization. |
+| `mailarium/platform/` | Dependency leaf. `settings.py` holds most configuration, the runtime profiles, and environment parsing helpers; `repo_paths.py` resolves runtime, output, and local-read roots; `validation.py` and `sanitization.py` hold input checks and output sanitization. |
 | `mailarium/model/` | Presentation-neutral messages, attachments, chunks, body normalization, thread inference, and other value objects. |
-| `mailarium/archive/` | The only SQLite owner. `ArchiveDatabase` (`database.py`) owns one `ArchiveSession` (`session.py`: connection plus one re-entrant operation lock) and exposes focused repositories under `repositories/` (messages, queries, attachments, evidence, custody, ingest ledger, entities, events, analytics, sparse, vector maintenance, diagnostics, mailbox-source visibility, and `mailbox` for accounts, sources, and proposals). `locking.py` serializes every public repository operation; `schema/` holds tables, migrations, and mailbox tables; `vectors.py` holds canonical vector rows with a rebuildable USearch accelerator; `visibility.py` holds default-retrieval visibility rules. |
+| `mailarium/archive/` | The only SQLite owner. `ArchiveDatabase` (`database.py`) owns one `ArchiveSession` (`session.py`: connection plus one re-entrant operation lock) and exposes focused repositories under `repositories/` (messages, queries, attachments, evidence, custody, ingest ledger, entities, events, analytics, sparse, vector maintenance, diagnostics, mailbox-source visibility, and `mailbox` for accounts, sources, and proposals). `locking.py` serializes every public repository operation; an error that leaves the outermost operation rolls back the transaction opened in it; `schema/` holds tables, migrations, and mailbox tables; `vectors.py` holds canonical vector rows with a rebuildable USearch accelerator; `visibility.py` holds default-retrieval visibility rules. |
 | `mailarium/retrieval/` | `SearchEngine` (`retriever.py`) composed from collaborators: query encoding, dense, image, and semantic search, sparse/BM25 retrieval and hybrid fusion (`hybrid.py`), reranking, semantic filters, query expansion, filtered search, visibility, archive summary, diagnostics, and threads. Embedders, index modules, and training helpers live alongside. |
 | `mailarium/ingestion/` | OLM parsing (`olm/`), attachment extraction and reprocessing (`attachments/`), entity, event, language, and sentiment enrichment (`enrichment/`), chunking, the ingest/embed pipeline, bounded maintenance, re-embedding, and reset jobs, and EWS record projection (`mailbox_ingest.py`). `api.py` and `context.py` expose the production facades and `ProductionIngestDependencies`; package exports are lazy. |
 | `mailarium/investigation/` | Answer-context assembly (`answer_context/`, split by responsibility: lanes, ranking, candidates, provenance, packing, rendering, workflow, and related modules), evidence and HTML exports, reports and dossiers (templates under `templates/`), network, temporal, thread, topic, deduplication, and writing analysis. |
@@ -149,9 +149,10 @@ connections, and evidence receive its archive; mailbox receives its mailbox
 service. Page modules never create parallel resources. Cache invalidation must
 close existing runtimes before clearing the Streamlit cache.
 
-The MCP server constructs the same runtime and holds an exclusive,
-stale-process-aware lock for its configured archive. The CLI constructs a
-runtime only for the selected command.
+The MCP server constructs the same runtime and holds an exclusive lock in the
+folder of its configured SQLite archive, so one server runs per folder; the
+lock ends with its process. The CLI constructs a runtime only for the selected
+command.
 
 ### OLM ingestion
 
@@ -177,7 +178,7 @@ sequenceDiagram
         Orch->>Pipeline: submit batch
         Pipeline->>DB: INSERT messages, chunks, vectors
     end
-    Pipeline-)Index: rebuild USearch once per space
+    Pipeline-)Index: publish USearch once per space
     Orch->>DB: checkpoint and close
     Orch-->>CLI: result summary
 ```
@@ -208,9 +209,16 @@ SQLite vector rows are canonical and the USearch file is a rebuildable
 accelerator, both governed by one atomic checkpoint protocol. The embedding
 consumer defers accelerator checkpoints until its bounded job
 finishes. Vector rows and retry state still commit to SQLite during the job;
-the derived index is rebuilt once per changed embedding space at scope exit.
-Nested checkpoint scopes share that boundary. Queries with pending operations
-use canonical vectors when an accelerator cannot yet be refreshed.
+the derived index is published once per changed embedding space at scope exit.
+Publication applies the journalled changes to a copy of the published file and
+falls back to a full build when the journal is large or the file does not match
+SQLite. Nested checkpoint scopes share that boundary. Queries with pending
+operations search the published index and add the rows it lacks; without a
+usable index they scan the canonical vectors in blocks.
+
+Code that needs several locks takes them in this order: runtime lock, archive
+operation lock, vector-collection lock, index file lock. A search takes runtime
+locks, so it must not start inside `ArchiveDatabase.operation()`.
 
 ### Retrieval and investigation
 
@@ -257,8 +265,13 @@ sequenceDiagram
 Step 2 is the only place the CLI touches retrieval; `ApplicationRuntime`
 built the `SearchEngine` before the command ran. If steps 4–9 leave fewer
 than `top_k` emails (filters and per-email deduplication drop candidates),
-`FilteredSearch` doubles the fetch size and repeats, up to a fixed ceiling.
-`HybridFusion` prefers learned sparse vectors and falls back to BM25; if
+`FilteredSearch` resolves the metadata filters to message ids in SQLite and
+ranks only those messages in the vector, BM25, and sparse channels. It doubles
+the fetch size while results are still missing, and sets
+`results_may_be_incomplete` in the search diagnostics when the fixed ceiling
+ends the search early.
+`HybridFusion` prefers learned sparse vectors, adds BM25 while some chunks have
+no sparse vector, and falls back to BM25 without a sparse encoder; if
 keyword retrieval fails it returns the dense results unchanged.
 
 Where in the code:
@@ -267,7 +280,9 @@ Where in the code:
 [mailarium/retrieval/retriever.py](../mailarium/retrieval/retriever.py)
 (`SearchEngine.search_filtered`),
 [mailarium/retrieval/filtered_search.py](../mailarium/retrieval/filtered_search.py)
-(`_execute`, `_collect_candidates`, `_post_process_candidates`),
+(`_execute`, `_matching_emails`, `_collect_candidates`),
+[mailarium/retrieval/filter_resolution.py](../mailarium/retrieval/filter_resolution.py)
+(`FilterResolver`),
 [mailarium/retrieval/hybrid.py](../mailarium/retrieval/hybrid.py)
 (`HybridFusion.merge`),
 [mailarium/retrieval/dense.py](../mailarium/retrieval/dense.py),
@@ -293,7 +308,8 @@ most 100 distinct source identities. Canonical rows and durable pending markers
 commit together before vector work; source hashes are finalized together only
 after indexing and its checkpoint succeed. A repeated source identity starts a
 new batch, preserving event order. Failed projection leaves retry markers and
-does not advance the folder cursor. Obsolete vectors are selected by message
+does not advance the folder cursor. A sync page without its continuation marker
+or state is refused, because guessing could hide messages that still exist. Obsolete vectors are selected by message
 UID rather than scanning all indexed IDs.
 
 Writes require process and account write gates plus an approved immutable
@@ -310,6 +326,7 @@ stateDiagram-v2
     pending --> approved: approve (CLI)
     pending --> rejected: reject (CLI)
     approved --> rejected: reject (CLI)
+    retryable --> rejected: reject (CLI)
     pending --> expired: deadline passed
     approved --> executing: claim_execution
     retryable --> executing: claim_execution
@@ -332,8 +349,14 @@ stateDiagram-v2
 Only `approved` and `retryable` proposals can be claimed, and a claim moves
 the proposal to `executing` inside one SQLite write so two processes cannot
 execute it twice. `uncertain` exists because a network failure after the EWS
-call leaves the remote result unknown; it is reconciled against the remote
-item or resolved by the operator, never retried blindly. Re-creating a
+call, a server-side timeout, an oversized answer, or an answer without a result
+code leaves the remote result unknown; it is reconciled against the remote
+item or resolved by the operator, never retried blindly. Only a "server busy"
+answer, a rejected login, or a request that never left this machine is
+`retryable`, and only until 15 minutes after the approval. A claim
+holds its own lease of at least 10 minutes; `reconcile` and `resolve` treat an
+overdue one as uncertain. Lists show overdue proposals as `expired`.
+Re-creating a
 proposal with the same digest reopens an `expired`, `failed` or `conflicted`
 row instead of inserting a duplicate.
 
@@ -390,14 +413,22 @@ Where in the code:
 [mailarium/archive/schema/mailbox.py](../mailarium/archive/schema/mailbox.py),
 [mailarium/archive/schema/migrations.py](../mailarium/archive/schema/migrations.py).
 
+An archive at the current schema version is opened without further checks, so
+every change to the DDL needs a new version. Older archives are upgraded in one
+write transaction; newer ones are refused.
+
+`attachment_surfaces` is no longer written or read: the surfaces are derived
+from the `attachments` row. Rows of earlier releases stay in the archive.
+
 Back up both the original source and SQLite before destructive maintenance.
 The repository does not provide automated backup, retention, encryption at
 rest, or disaster-recovery orchestration.
 
 ## Configuration and trust boundaries
 
-All Mailarium-owned configuration is defined in
-`mailarium/platform/settings.py`. The CLI, ingest, and MCP `main()` functions
+Most configuration is defined in `mailarium/platform/settings.py`;
+[Operations](OPERATIONS.md#configuration-sources-and-precedence) lists the
+variables read elsewhere. The CLI, ingest, and MCP `main()` functions
 load `.env` when they start, without replacing variables already present in
 the process; importing those modules does not load it. Streamlit does not load
 `.env`; it uses its process environment and optional validated sidebar path

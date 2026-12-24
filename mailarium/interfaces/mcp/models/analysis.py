@@ -7,11 +7,14 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
 from .base import (
+    MAX_OFFSET,
     DateRangeInput,
     PlainInput,
     StrictInput,
+    _default_output_path,
     _validate_olm_path,
     _validate_output_path,
+    refuse_unused,
 )
 
 __all__ = [
@@ -104,9 +107,16 @@ class ThreadSummaryInput(StrictInput):
 class ActionItemsInput(StrictInput):
     """Input for action item extraction."""
 
-    conversation_id: str | None = Field(default=None, description="Thread ID. If omitted, scans recent emails.")
+    conversation_id: str | None = Field(default=None, description="Thread ID. If omitted, set days to scan recent emails.")
     days: int | None = Field(default=None, ge=1, le=365, description="Scan emails from last N days.")
     limit: int = Field(default=20, ge=1, le=100, description="Max action items to return.")
+
+    @model_validator(mode="after")
+    def one_scope(self):
+        """Reject a time range beside a thread, which is always read completely."""
+        if self.conversation_id:
+            refuse_unused("conversation_id", self, ("days",))
+        return self
 
 
 class DecisionsInput(StrictInput):
@@ -115,6 +125,13 @@ class DecisionsInput(StrictInput):
     conversation_id: str | None = Field(default=None, description="Thread ID to extract decisions from.")
     days: int | None = Field(default=None, ge=1, le=365, description="Scan emails from last N days.")
     limit: int = Field(default=30, ge=1, le=100, description="Max decisions to return.")
+
+    @model_validator(mode="after")
+    def one_scope(self):
+        """Reject a time range beside a thread, which is always read completely."""
+        if self.conversation_id:
+            refuse_unused("conversation_id", self, ("days",))
+        return self
 
 
 # ── Relationship Inputs ─────────────────────────────────────
@@ -259,6 +276,7 @@ class EmailThreadLookupInput(StrictInput):
         min_length=1,
     )
     limit: int = Field(default=50, ge=1, le=200, description="Max emails in the thread to return.")
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET, description="Position in the date-ordered thread to start from.")
 
     @model_validator(mode="after")
     def exactly_one_key(self):
@@ -311,6 +329,13 @@ class EmailTemporalInput(DateRangeInput, StrictInput):
     sender: str | None = Field(default=None, description="Filter by sender email.")
     limit: int = Field(default=20, ge=1, le=100, description="Max sender rows for the response_times recent-sample output.")
 
+    @model_validator(mode="after")
+    def supported_filters(self):
+        """Reject filters that the selected analysis cannot apply."""
+        unsupported = {"activity": ("date_from", "date_to", "sender"), "response_times": ("date_from", "date_to")}
+        refuse_unused(f"analysis='{self.analysis}'", self, unsupported.get(self.analysis, ()))
+        return self
+
 
 class EmailQualityInput(PlainInput):
     """Input for data quality checks.
@@ -354,8 +379,10 @@ class EmailReportInput(StrictInput):
         description="Report type: 'archive', 'network', or 'writing'.",
     )
     output_path: str = Field(
-        default="private/exports/report.html",
-        description="Output file path (for archive/network types; network defaults to private/exports/network.graphml).",
+        default_factory=lambda: _default_output_path("report", ".html"),
+        description=(
+            "Output file path (for archive/network types). Default: a timestamped .html or .graphml name below the output root."
+        ),
     )
     title: str = Field(
         default="Email Archive Report",
@@ -389,7 +416,14 @@ class EmailReportInput(StrictInput):
     def network_default_extension(self):
         """Give the GraphML network export a .graphml default instead of the HTML report name."""
         if self.type == "network" and "output_path" not in self.model_fields_set:
-            self.output_path = "private/exports/network.graphml"
+            self.output_path = _default_output_path("network", ".graphml")
+        return self
+
+    @model_validator(mode="after")
+    def supported_filters(self):
+        """Reject a sender for the reports that always cover the whole archive."""
+        if self.type != "writing":
+            refuse_unused(f"type='{self.type}'", self, ("sender",))
         return self
 
 
@@ -413,7 +447,14 @@ class EmailAttachmentsInput(StrictInput):
         description="Filter by sender (partial match, list mode only).",
     )
     limit: int = Field(default=50, ge=1, le=200, description="Max results to return.")
-    offset: int = Field(default=0, ge=0, description="Pagination offset (list mode only).")
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET, description="Pagination offset (list mode only).")
+
+    @model_validator(mode="after")
+    def supported_filters(self):
+        """Reject filters that the selected mode cannot apply."""
+        unused = {"search": ("sender", "offset"), "stats": ("filename", "extension", "mime_type", "sender", "offset")}
+        refuse_unused(f"mode='{self.mode}'", self, unused.get(self.mode, ()))
+        return self
 
 
 class EmailAdminInput(StrictInput):

@@ -91,7 +91,6 @@ def _answer_quality(
     *,
     candidates: list[dict[str, Any]],
     attachment_candidates: list[dict[str, Any]],
-    conversation_groups: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Return a compact confidence and ambiguity summary for the answer bundle."""
     ordered = _ordered_evidence(candidates, attachment_candidates)
@@ -100,11 +99,11 @@ def _answer_quality(
 
     top = ordered[0]
     top_score = _evidence_rank_score(top)
-    second_score = _evidence_rank_score(ordered[1]) if len(ordered) > 1 else 0.0
-    gap = top_score - second_score
-    confidence_label, ambiguity_reason = _confidence_label(len(ordered), top_score, gap)
-    alternatives, alternative_references = _alternative_candidates(ordered, confidence_label)
-    thread_context = _top_thread_context(top, conversation_groups)
+    rivals = [item for item in ordered[1:] if not top.get("uid") or item.get("uid") != top.get("uid")]
+    gap = top_score - (_evidence_rank_score(rivals[0]) if rivals else 0.0)
+    confidence_label, ambiguity_reason = _confidence_label(bool(rivals), top_score, gap)
+    alternatives, alternative_references = _alternative_candidates(rivals, confidence_label)
+    thread_context = _top_thread_context(top)
 
     return {
         "confidence_label": confidence_label,
@@ -134,47 +133,36 @@ def _empty_answer_quality() -> dict[str, Any]:
     }
 
 
-def _confidence_label(item_count: int, top_score: float, gap: float) -> tuple[str, str]:
-    """Classify confidence from top score and runner-up gap, flagging close scores as ambiguous."""
-    if item_count > 1 and gap <= 0.03:
+def _confidence_label(has_rival: bool, top_score: float, gap: float) -> tuple[str, str]:
+    """Classify a weak top score first, then flag a close score of another message as ambiguous."""
+    if top_score < 0.6:
+        return "low", "weak_top_score"
+    if has_rival and gap <= 0.03:
         return "ambiguous", "close_top_scores"
     if top_score >= 0.85 and gap >= 0.15:
         return "high", ""
-    if top_score < 0.6:
-        return "low", "weak_top_score"
     return "medium", ""
 
 
-def _alternative_candidates(ordered: list[dict[str, Any]], confidence_label: str) -> tuple[list[str], list[dict[str, str]]]:
-    """Expose at most two runner-up references unless the top candidate is high confidence."""
+def _alternative_candidates(rivals: list[dict[str, Any]], confidence_label: str) -> tuple[list[str], list[dict[str, str]]]:
+    """Expose at most two references to other messages unless the top candidate is high confidence."""
     if confidence_label == "high":
         return [], []
-    alternatives = ordered[1:3]
+    alternatives = rivals[:2]
     return [str(item.get("uid") or "") for item in alternatives if item.get("uid")], [
         _citation_reference(item) for item in alternatives
     ]
 
 
-def _top_thread_context(top: dict[str, Any], conversation_groups: list[dict[str, Any]]) -> dict[str, str]:
-    """Derive canonical or inferred thread identity from the leading conversation group or candidate."""
-    if conversation_groups:
-        group = conversation_groups[0]
-        return {
-            "top_conversation_id": str(group.get("conversation_id") or ""),
-            "top_thread_group_id": str(group.get("thread_group_id") or ""),
-            "top_thread_group_source": str(group.get("thread_group_source") or ""),
-        }
-    if top.get("conversation_id"):
-        conversation_id = str(top.get("conversation_id") or "")
-        return {
-            "top_conversation_id": conversation_id,
-            "top_thread_group_id": conversation_id,
-            "top_thread_group_source": "canonical",
-        }
+def _top_thread_context(top: dict[str, Any]) -> dict[str, str]:
+    """Return the top candidate's own canonical or inferred thread identity."""
+    conversation_id = str(top.get("conversation_id") or "")
+    inferred_thread_id = str(top.get("inferred_thread_id") or "")
+    source = "canonical" if conversation_id else "inferred" if inferred_thread_id else ""
     return {
-        "top_conversation_id": "",
-        "top_thread_group_id": str(top.get("inferred_thread_id") or ""),
-        "top_thread_group_source": "inferred" if top.get("inferred_thread_id") else "",
+        "top_conversation_id": conversation_id,
+        "top_thread_group_id": str(top.get("thread_group_id") or conversation_id or inferred_thread_id),
+        "top_thread_group_source": str(top.get("thread_group_source") or source),
     }
 
 

@@ -38,7 +38,7 @@
     <td><a href="#evidence-{{ ei.evidence_number }}">{{ ei.evidence_number }}</a></td>
     <td><span class="badge badge-{{ ei.category }}">{{ ei.category }}</span></td>
     <td>{{ ei.date_short }}</td>
-    <td>{{ ei.sender_short }}</td>
+    <td>{{ ei.sender_short | visible }}</td>
     <td>{{ ei.summary_short }}</td>
     <td class="relevance-stars">{{ ei.relevance_stars }}</td>
   </tr>
@@ -55,14 +55,18 @@
 <!-- Relationship Analysis -->
 <div class="page-break"></div>
 <h2 id="relationships">Relationship Analysis</h2>
+{% if relationships_left_out %}
+<p>This section covers {{ relationship_data | length }} of {{ relationship_data | length + relationships_left_out | length }}
+addresses, in alphabetical order. Not covered: {{ relationships_left_out | join(', ') | visible }}.</p>
+{% endif %}
 {% for person in relationship_data %}
 <div class="relationship-card">
-  <h3>{{ person.email }}</h3>
+  <h3>{{ person.email | visible }}</h3>
   <p><strong>Sent:</strong> {{ person.send_count }} | <strong>Received:</strong> {{ person.receive_count }} | <strong>Bridge Score:</strong> {{ person.bridge_score }}</p>
   {% if person.top_contacts %}
   <p><strong>Top Contacts:</strong>
     {% for c in person.top_contacts[:5] %}
-      {{ c.partner }} ({{ c.total }}{% if not loop.last %}), {% else %}){% endif %}
+      {{ c.partner | visible }} ({{ c.total }}{% if not loop.last %}), {% else %}){% endif %}
     {% endfor %}
   </p>
   {% endif %}
@@ -91,8 +95,8 @@
       <td>{{ event.timestamp }}</td>
       <td>{{ event.action }}</td>
       <td>{{ event.actor }}</td>
-      <td>{{ event.target_type }}:{{ event.target_id }}</td>
-      <td class="hash">{{ event.content_hash }}</td>
+      <td>{{ event.target_type }}{% if event.target_id %}:{{ event.target_id }}{% endif %}{% if event.evidence_number %} ({{ event.evidence_number }}){% endif %}</td>
+      <td class="hash">{{ event.content_hash or '' }}</td>
     </tr>
     {% endfor %}
   </tbody>

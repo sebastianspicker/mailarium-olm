@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 from typing import Any, Literal
 
 import numpy as np
@@ -16,6 +17,8 @@ from mailarium.platform.settings import (
     resolve_device,
     resolve_embedding_load_mode,
 )
+
+from .offline_loading import offline_model_load
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,7 @@ class ImageEmbedder:
         self.max_pixels = max(int(max_pixels), 1)
         self._model: Any | None = None
         self._processor: Any | None = None
+        self._load_lock = threading.Lock()
         self._load_error: str = ""
 
     @property
@@ -88,7 +92,7 @@ class ImageEmbedder:
                 features = self._model.get_image_features(**inputs)
             return _normalized_vector(features)
         except Exception:
-            logger.debug("Failed to encode image %s", filename, exc_info=True)
+            logger.warning("Failed to encode image %s", filename, exc_info=True)
             return None
 
     def encode_text(self, text: str) -> list[float] | None:
@@ -98,13 +102,13 @@ class ImageEmbedder:
         try:
             self._ensure_loaded()
             assert self._model is not None and self._processor is not None
-            inputs = self._processor(text=[text], padding="max_length", return_tensors="pt")
+            inputs = self._processor(text=[text], padding="max_length", truncation=True, return_tensors="pt")
             inputs = {name: value.to(self.device) for name, value in inputs.items()}
             with _torch_inference():
                 features = self._model.get_text_features(**inputs)
             return _normalized_vector(features)
         except Exception:
-            logger.debug("Failed to encode image-search text", exc_info=True)
+            logger.warning("Failed to encode image-search text", exc_info=True)
             return None
 
     def runtime_summary(self) -> dict[str, Any]:
@@ -119,9 +123,15 @@ class ImageEmbedder:
         }
 
     def _ensure_loaded(self) -> None:
-        """Load the image model and processor once before inference."""
+        """Load the image model and processor once, also when several threads need them first."""
         if self._model is not None and self._processor is not None:
             return
+        with self._load_lock:
+            if self._model is None or self._processor is None:
+                self._load_model()
+
+    def _load_model(self) -> None:
+        """Load both parts while the caller holds the load lock, and publish them once they are ready."""
         from transformers import AutoModel, AutoProcessor
 
         load_options: dict[str, Any] = {
@@ -129,18 +139,21 @@ class ImageEmbedder:
         }
         if self.load_mode == "local_only":
             load_options["local_files_only"] = True
-        self._processor = AutoProcessor.from_pretrained(
-            self.model_name,
-            revision=self.model_revision,
-            **load_options,
-        )
-        self._model = AutoModel.from_pretrained(
-            self.model_name,
-            revision=self.model_revision,
-            use_safetensors=True,
-            **load_options,
-        ).to(self.device)
-        self._model.eval()
+        with offline_model_load(self.load_mode == "local_only"):
+            processor = AutoProcessor.from_pretrained(
+                self.model_name,
+                revision=self.model_revision,
+                **load_options,
+            )
+            model = AutoModel.from_pretrained(
+                self.model_name,
+                revision=self.model_revision,
+                use_safetensors=True,
+                **load_options,
+            ).to(self.device)
+        model.eval()
+        self._processor = processor
+        self._model = model
 
 
 def _validated_image(image_bytes: bytes, *, max_pixels: int) -> Any:
@@ -157,6 +170,8 @@ def _validated_image(image_bytes: bytes, *, max_pixels: int) -> Any:
 
 def _normalized_vector(features: Any) -> list[float]:
     """Convert model output to a unit vector and reject degenerate embeddings."""
+    # Transformers 5 wraps the projected features in an output object.
+    features = getattr(features, "pooler_output", features)
     if hasattr(features, "detach"):
         features = features.detach().cpu().float().numpy()
     array = np.asarray(features, dtype=np.float32).reshape(-1)

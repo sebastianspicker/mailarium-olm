@@ -11,6 +11,7 @@ from mailarium.platform.settings import resolve_runtime_settings
 from .archive_summary import ArchiveSummary
 from .dense import DenseRetriever
 from .diagnostics import SearchDiagnostics
+from .filter_resolution import FilterResolver
 from .filtered_search import FilteredSearch
 from .hybrid import BM25Retriever, HybridFusion, SparseRetriever
 from .image_search import ImageSearch
@@ -106,6 +107,7 @@ class SearchEngine:
         )
         self._reranker = ResultReranker(settings)
         self._semantic_filters = SemanticFilterResolver(database, self._diagnostics)
+        self._filter_resolver = FilterResolver(database, self._visibility)
         self._expansion = QueryExpansion(
             database=database,
             encoder=self._encoder,
@@ -115,8 +117,6 @@ class SearchEngine:
         self._filtered_search = FilteredSearch(
             settings=settings,
             semantic_search=self._semantic_search,
-            dense=dense,
-            encoder=self._encoder,
             hybrid=HybridFusion(
                 collection=self.collection,
                 sparse=self._sparse,
@@ -126,6 +126,7 @@ class SearchEngine:
             reranker=self._reranker,
             visibility=self._visibility,
             semantic_filters=self._semantic_filters,
+            filter_resolver=self._filter_resolver,
             expansion=self._expansion,
             diagnostics=self._diagnostics,
         )
@@ -142,6 +143,7 @@ class SearchEngine:
             self._sparse,
             self._visibility,
             self._semantic_filters,
+            self._filter_resolver,
             self._expansion,
             self._summary,
         ):
@@ -221,11 +223,12 @@ class SearchEngine:
         id, the archive's shared thread query resolves it (e.g. header-linked
         threads keyed by ``inferred_thread_id``).
         """
-        results = thread_results(self.collection, conversation_id, top_k)
+        results = thread_results(self.collection, conversation_id, top_k, visible=self._visibility.visible)
         if not results and self._email_db is not None and conversation_id and conversation_id.strip():
             thread_emails = self._email_db.queries.get_thread_emails(conversation_id.strip())
-            results = thread_results_for_uids(self.collection, [str(email["uid"]) for email in thread_emails], top_k)
-        return self._visibility.visible(results)
+            uids = [str(email["uid"]) for email in thread_emails]
+            results = thread_results_for_uids(self.collection, uids, top_k, visible=self._visibility.visible)
+        return results
 
     def list_senders(self, limit: int = 50) -> list[dict[str, Any]]:
         """List unique senders sorted by message count.
@@ -249,8 +252,10 @@ class SearchEngine:
         return self._summary.stats()
 
     def reset_index(self) -> None:
-        """Clear derived vector rows without deleting relational email data."""
+        """Clear derived vector and sparse rows and mark ingest state pending, without deleting relational email data."""
         logger.warning("Resetting vector indexes at %s", self.vector_index_path)
+        if self._email_db is not None:
+            self._email_db.vector_maintenance.reset_vector_data()
         self.collection.reset()
         self.image_collection.reset()
 

@@ -42,9 +42,13 @@ def _resolve_exact_wording_requested(*, question: str, explicit: bool | None = N
 def _has_weak_evidence(
     candidates: list[dict[str, Any]],
     attachment_candidates: list[dict[str, Any]],
+    claimed_references: list[dict[str, str]],
 ) -> bool:
-    """Detect when weak-message evidence dominates and must constrain the answer claim."""
-    return any(_is_weak_evidence_item(item) for item in [*candidates, *attachment_candidates])
+    """Detect whether the top item or an item cited beside it rests on weak-message evidence."""
+    claimed = {_reference_token(reference) for reference in claimed_references}
+    ordered = _ordered_evidence(candidates, attachment_candidates)
+    cited = [item for item in ordered[1:] if _reference_token(_citation_reference(item)) in claimed]
+    return any(_is_weak_evidence_item(item) for item in [*ordered[:1], *cited])
 
 
 def _answer_policy(
@@ -64,7 +68,8 @@ def _answer_policy(
     top_candidate_reference = _citation_reference(answer_quality.get("top_candidate_reference") or {})
     alternative_candidate_references = _citation_reference_payloads(answer_quality.get("alternative_candidate_references"))
     exact_wording = _resolve_exact_wording_requested(question=question, explicit=exact_wording_requested)
-    weak_evidence = _has_weak_evidence(candidates, attachment_candidates)
+    cited_references = alternative_candidate_references[:1] if confidence_label == "ambiguous" else []
+    weak_evidence = _has_weak_evidence(candidates, attachment_candidates, cited_references)
     verification_mode = _verification_mode(evidence_mode, exact_wording, confidence_label, weak_evidence)
     decision = _answer_decision(confidence_label, ambiguity_reason, weak_evidence)
     cite_candidate_uids = [uid for uid in [top_candidate_uid, *alternative_candidates] if uid]

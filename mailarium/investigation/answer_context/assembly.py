@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 from mailarium.model.data_shapes import as_dict
@@ -16,7 +17,7 @@ from .models import AnswerContextRuntime
 from .payload import rebuild_runtime_sections
 from .policy import _resolve_exact_wording_requested
 from .search import _search_across_query_lanes
-from .speakers import _speaker_attribution_for_candidate
+from .speakers import _quoted_speaker_for_candidate, _speaker_attribution_for_candidate
 from .text import _dicts
 from .threads import (
     _attach_conversation_context,
@@ -63,34 +64,22 @@ def _answer_context_search_kwargs(params: AnswerContextRequest, top_k: int) -> d
 
 def _load_search_results(runtime: AnswerContextRuntime) -> None:
     """Load search results while preserving the caller's fallback behavior."""
-    preloaded_rows = _dicts(runtime.preloaded_evidence_rows)
-    if runtime.preloaded_results is None and not preloaded_rows:
-        runtime.results, runtime.lane_diagnostics, runtime.retrieval_context = _search_across_query_lanes(
-            retriever=runtime.retriever,
-            search_kwargs=runtime.search_kwargs,
-            query_lanes=runtime.query_lanes,
-            top_k=runtime.effective_top_k,
-            scan_id=runtime.params.scan_id,
-        )
-    else:
-        runtime.results = list(runtime.preloaded_results)[: runtime.effective_top_k] if runtime.preloaded_results else []
-        runtime.lane_diagnostics = []
-        runtime.retrieval_context = {}
+    runtime.results, runtime.lane_diagnostics, runtime.retrieval_context = _search_across_query_lanes(
+        retriever=runtime.retriever,
+        search_kwargs=runtime.search_kwargs,
+        query_lanes=runtime.query_lanes,
+        top_k=runtime.effective_top_k,
+        scan_id=runtime.params.scan_id,
+    )
     runtime.retrieval_context.setdefault("original_query", str(runtime.search_kwargs.get("query") or ""))
     if runtime.lane_diagnostics:
         first_lane = as_dict(runtime.lane_diagnostics[0])
         runtime.retrieval_context.setdefault("executed_query", str(first_lane.get("executed_query") or ""))
-    runtime.candidate_data = preload_candidate_data(
-        runtime.db,
-        results=runtime.results,
-        preloaded_rows=preloaded_rows,
-    )
+    runtime.candidate_data = preload_candidate_data(runtime.db, results=runtime.results)
     runtime.full_map = runtime.candidate_data.full_by_uid
     runtime.segments_by_uid = runtime.candidate_data.segments_by_uid
     runtime.candidates, runtime.attachment_candidates = build_initial_candidate_rows(
-        preloaded_rows=preloaded_rows,
         results=runtime.results,
-        db=runtime.db,
         data=runtime.candidate_data,
         params=runtime.params,
         exact_wording=runtime.exact_wording,
@@ -107,15 +96,10 @@ def run_retrieval_stage(runtime: AnswerContextRuntime) -> None:
     runtime.effective_top_k = min(runtime.params.max_results, runtime.settings.mcp_max_search_results)
     runtime.search_kwargs = _answer_context_search_kwargs(runtime.params, runtime.effective_top_k)
     runtime.query_lanes = _derive_query_lanes(
-        retriever=runtime.retriever,
         params=runtime.params,
         search_kwargs=runtime.search_kwargs,
     )
-    explicit = runtime.search_kwargs.get("_exact_wording_requested")
-    runtime.exact_wording = _resolve_exact_wording_requested(
-        question=runtime.params.question,
-        explicit=bool(explicit) if explicit is not None else getattr(runtime.params, "exact_wording_requested", None),
-    )
+    runtime.exact_wording = bool(runtime.search_kwargs["_exact_wording_requested"])
     _load_search_results(runtime)
     runtime.candidates, runtime.deduped_body = _dedupe_evidence_items(runtime.candidates)
     runtime.attachment_candidates, runtime.deduped_attachments = _dedupe_evidence_items(runtime.attachment_candidates)
@@ -160,6 +144,7 @@ def _attach_thread_context(runtime: AnswerContextRuntime) -> None:
         runtime.db,
         candidates=runtime.candidates,
         attachment_candidates=runtime.attachment_candidates,
+        thread_cache=runtime.thread_cache,
     )
     _attach_conversation_context([*runtime.candidates, *runtime.attachment_candidates], by_id)
 
@@ -184,6 +169,8 @@ def _enrich_body_candidate(runtime: AnswerContextRuntime, candidate: dict[str, A
     )
     if speaker:
         candidate["speaker_attribution"] = speaker
+    if candidate.get("quoted"):
+        candidate["quoted_speaker"] = _quoted_speaker_for_candidate(candidate, speaker)
 
 
 def run_enrichment_stage(runtime: AnswerContextRuntime) -> None:
@@ -201,7 +188,7 @@ def run_analysis_stage(runtime: AnswerContextRuntime) -> None:
     """Build generic answer policy, timeline, and retrieval diagnostics."""
     rebuild_runtime_sections(
         runtime,
-        conversation_group_summaries=_conversation_group_summaries,
+        conversation_group_summaries=partial(_conversation_group_summaries, thread_cache=runtime.thread_cache),
         attach_conversation_context=_attach_conversation_context,
     )
     runtime.retrieval_diagnostics = _retrieval_diagnostics(

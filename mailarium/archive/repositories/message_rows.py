@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,9 +12,9 @@ from mailarium.model import Message
 from mailarium.model.attachment_identity import (
     ATTACHMENT_TEXT_NORMALIZATION_VERSION,
     ensure_attachment_identity,
+    folded_file_name,
     normalize_attachment_search_text,
 )
-from mailarium.model.attachment_surfaces import attachment_surface_rows_for_attachment
 from mailarium.model.body_normalization import BODY_NORMALIZATION_VERSION
 
 from ..sql import sql_in_placeholders as _sql_in_placeholders
@@ -290,41 +291,6 @@ def _mapping_value(mapping: dict[str, Any], key: str, default: Any) -> Any:
     return mapping.get(key, default) or default
 
 
-def collect_attachment_surface_rows(
-    email: Message,
-) -> list[tuple]:
-    """Collect attachment surface rows for an email.
-
-    Args:
-        email: The Message object to extract attachment surfaces from.
-
-    Returns:
-        A list of tuples containing attachment surface data for database insertion,
-        including text extraction details and surface metadata for search.
-    """
-    rows: list[tuple] = []
-    for att in getattr(email, "attachments", []) or []:
-        attachment_id, _content_sha256 = ensure_attachment_identity(att)
-        extracted_text = str(att.get("extracted_text", "") or "")
-        normalized_text = str(att.get("normalized_text", "") or "") or normalize_attachment_search_text(extracted_text)
-        rows.extend(
-            attachment_surface_rows_for_attachment(
-                email_uid=email.uid,
-                attachment_name=str(att.get("name", "") or ""),
-                attachment_id=attachment_id,
-                extracted_text=extracted_text,
-                normalized_text=normalized_text,
-                text_locator=att.get("text_locator") or {},
-                extraction_state=str(att.get("extraction_state") or ""),
-                evidence_strength=str(att.get("evidence_strength") or ""),
-                ocr_used=bool(att.get("ocr_used")),
-                ocr_confidence=float(att.get("ocr_confidence") or 0.0),
-                surfaces=att.get("surfaces"),
-            )
-        )
-    return rows
-
-
 def collect_recipients_and_pairs(email: Message) -> tuple[list[tuple], list[tuple[str, str]]]:
     """Collect recipient rows and all-recipient pairs for an email.
 
@@ -348,7 +314,11 @@ def collect_recipients_and_pairs(email: Message) -> tuple[list[tuple], list[tupl
     ):
         recipient_rows.extend(rows)
         all_recipients.extend((row[2], row[1]) for row in rows)
-    return recipient_rows, all_recipients
+    # An address in both To and Cc received one message.
+    unique: dict[str, tuple[str, str]] = {}
+    for name, address in all_recipients:
+        unique.setdefault(address.casefold(), (name, address))
+    return recipient_rows, list(unique.values())
 
 
 def persist_single_related_rows(cur, email: Message, *, infer_parent: bool = True) -> None:
@@ -380,7 +350,6 @@ def persist_single_related_rows(cur, email: Message, *, infer_parent: bool = Tru
 def _persist_single_attachments(cur: Any, email: Message) -> None:
     """Persist single attachments while preserving the invariants of email database persistence."""
     attachments = collect_attachment_rows(email)
-    attachment_surfaces = collect_attachment_surface_rows(email)
     if attachments:
         cur.executemany(
             "INSERT INTO attachments(email_uid, name, attachment_id, mime_type, size, content_sha256, content_id, "
@@ -388,14 +357,6 @@ def _persist_single_attachments(cur: Any, email: Message) -> None:
             "failure_reason, text_preview, extracted_text, normalized_text, text_normalization_version, locator_version, "
             "text_source_path, text_locator_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             attachments,
-        )
-    if attachment_surfaces:
-        cur.executemany(
-            "INSERT OR REPLACE INTO attachment_surfaces("
-            "surface_id, attachment_id, email_uid, attachment_name, surface_kind, origin_kind, text, normalized_text, "
-            "alignment_map_json, language, language_confidence, ocr_confidence, surface_hash, locator_json, quality_json"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            attachment_surfaces,
         )
 
 
@@ -440,7 +401,6 @@ class BatchRows:
     recipients: list[tuple] = field(default_factory=list)
     categories: list[tuple] = field(default_factory=list)
     attachments: list[tuple] = field(default_factory=list)
-    attachment_surfaces: list[tuple] = field(default_factory=list)
     contacts: list[tuple] = field(default_factory=list)
     edges: list[tuple] = field(default_factory=list)
     segments: list[tuple] = field(default_factory=list)
@@ -450,7 +410,6 @@ def collect_batch_related_rows(cur: Any, email: Message, rows: BatchRows) -> Non
     """Collect attachment, recipient, and contact rows for a batch transaction."""
     rows.categories.extend(collect_category_rows(email))
     rows.attachments.extend(collect_attachment_rows(email))
-    rows.attachment_surfaces.extend(collect_attachment_surface_rows(email))
     recipient_rows, all_recipients = collect_recipients_and_pairs(email)
     rows.recipients.extend(recipient_rows)
     rows.segments.extend(segment_rows_for_email(email.uid, _attr(email, "segments", [])))
@@ -481,13 +440,6 @@ def persist_batch_rows(cur: Any, rows: BatchRows) -> None:
             "failure_reason, text_preview, extracted_text, normalized_text, text_normalization_version, locator_version, "
             "text_source_path, text_locator_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             rows.attachments,
-        ),
-        (
-            "INSERT OR REPLACE INTO attachment_surfaces("
-            "surface_id, attachment_id, email_uid, attachment_name, surface_kind, origin_kind, text, normalized_text, "
-            "alignment_map_json, language, language_confidence, ocr_confidence, surface_hash, locator_json, quality_json"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            rows.attachment_surfaces,
         ),
     )
     for statement, values in statements:
@@ -526,10 +478,18 @@ def replace_mailbox_body_evidence(conn: Any, email: Message) -> None:
 
 
 def replace_mailbox_recipients(conn: Any, email: Message) -> None:
-    """Replace envelope recipients for a changed mailbox item."""
+    """Replace envelope recipients for a changed mailbox item, keeping what EWS does not deliver."""
+    if not (email.to or email.cc or email.bcc):
+        return
+    names = {
+        str(row["address"]).casefold(): row["display_name"]
+        for row in conn.execute(
+            "SELECT address,display_name FROM recipients WHERE email_uid=? AND display_name<>''", (email.uid,)
+        )
+    }
     conn.execute("DELETE FROM recipients WHERE email_uid=?", (email.uid,))
     rows = [
-        (email.uid, address, "", kind)
+        (email.uid, address, names.get(address.casefold(), ""), kind)
         for kind, values in (("to", email.to), ("cc", email.cc), ("bcc", email.bcc))
         for address in values
         if address
@@ -552,13 +512,79 @@ def _attachment_key(att: dict[str, Any]) -> tuple[str, str, int, str, int]:
     )
 
 
-def _attachment_existing_indexes(
-    attachments: list[dict[str, Any]],
-) -> tuple[dict[tuple[str, str, int, str, int], dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Index existing attachments by stable ID, content hash, and ordinal."""
-    by_key = {_attachment_key(att): att for att in attachments}
-    by_id = {attachment_id: att for att in attachments if (attachment_id := str(att.get("attachment_id") or ""))}
-    return by_key, by_id
+def _attachment_sha(att: dict[str, Any]) -> str:
+    """Return the payload hash of an attachment row, empty when its bytes were never read."""
+    return str(att.get("content_sha256") or "")
+
+
+def _attachment_content_differs(att: dict[str, Any], existing: dict[str, Any]) -> bool:
+    """Return whether two rows are known to carry different payload bytes."""
+    new_sha, stored_sha = _attachment_sha(att), _attachment_sha(existing)
+    return bool(new_sha and stored_sha and new_sha != stored_sha)
+
+
+def _attachment_slots(attachments: list[dict[str, Any]]) -> list[tuple[object, ...]]:
+    """Return each row's reconciliation key plus its rank among the rows that share the key."""
+    seen: dict[tuple[str, str, int, str, int], int] = {}
+    slots: list[tuple[object, ...]] = []
+    for att in attachments:
+        key = _attachment_key(att)
+        slots.append((key, seen.get(key, 0)))
+        seen[key] = seen.get(key, 0) + 1
+    return slots
+
+
+def _matched_existing_attachments(
+    attachments: list[dict[str, Any]], existing_attachments: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the stored predecessor of each new row, empty when it has none, and the stored rows without a successor.
+
+    Every stored row is used at most once. A shared payload hash decides first, then the position among rows of the
+    same name, type and size. A row whose payload changed takes its old position but inherits nothing from it.
+    """
+    new_slots, stored_slots = _attachment_slots(attachments), _attachment_slots(existing_attachments)
+    new_ids = [ensure_attachment_identity(att)[0] for att in attachments]
+
+    def same_hash(new: int, stored: int) -> bool:
+        return bool(sha := _attachment_sha(attachments[new])) and sha == _attachment_sha(existing_attachments[stored])
+
+    def compatible(new: int, stored: int) -> bool:
+        return not _attachment_content_differs(attachments[new], existing_attachments[stored])
+
+    rules: tuple[Callable[[int, int], bool], ...] = (
+        lambda new, stored: same_hash(new, stored) and new_slots[new][0] == stored_slots[stored][0],
+        same_hash,
+        lambda new, stored: new_slots[new] == stored_slots[stored],
+        lambda new, stored: new_slots[new][0] == stored_slots[stored][0] and compatible(new, stored),
+        lambda new, stored: new_ids[new] == existing_attachments[stored].get("attachment_id") and compatible(new, stored),
+    )
+    matches: dict[int, int] = {}
+    free = list(range(len(existing_attachments)))
+    for rule in rules:
+        for new in range(len(attachments)):
+            stored = None if new in matches else next((index for index in free if rule(new, index)), None)
+            if stored is not None:
+                matches[new] = stored
+                free.remove(stored)
+    # Exchange and an export report different sizes and types for one file, so leftovers of one name pair up in order
+    # when both sides have equally many.
+    left = [new for new in range(len(attachments)) if new not in matches]
+    for name in {folded_file_name(attachments[new].get("name")) for new in left}:
+        same_new = [new for new in left if folded_file_name(attachments[new].get("name")) == name]
+        same_stored = [index for index in free if folded_file_name(existing_attachments[index].get("name")) == name]
+        if name and len(same_new) == len(same_stored) and all(map(compatible, same_new, same_stored, strict=True)):
+            matches.update(zip(same_new, same_stored, strict=True))
+            free = [index for index in free if index not in same_stored]
+    matched = [
+        existing_attachments[matches[new]] if new in matches and compatible(new, matches[new]) else {}
+        for new in range(len(attachments))
+    ]
+    return matched, [existing_attachments[index] for index in free]
+
+
+def _is_irreplaceable(att: dict[str, Any]) -> bool:
+    """Return whether a stored row holds content that a copy of the message without this file cannot give back."""
+    return bool(att.get("extracted_text") or _attachment_sha(att))
 
 
 def _attachment_value(att: dict[str, Any], existing: dict[str, Any], key: str, default: Any = "") -> Any:
@@ -579,21 +605,76 @@ def _attachment_ocr_used(att: dict[str, Any], existing: dict[str, Any]) -> bool:
     return bool(value if value is not None else existing.get("ocr_used", False))
 
 
-def _attachment_persistence_rows(
-    email_uid: str, att: dict[str, Any], existing: dict[str, Any]
-) -> tuple[tuple[object, ...], list[tuple]]:
-    """Convert attachment objects into normalized rows for replacement persistence."""
+# What one extraction run produced for a payload: kept or replaced as a whole, never mixed between two runs.
+_EXTRACTION_RESULT_FIELDS = (
+    "extraction_state",
+    "evidence_strength",
+    "ocr_used",
+    "ocr_engine",
+    "ocr_lang",
+    "ocr_confidence",
+    "failure_reason",
+    "text_preview",
+    "extracted_text",
+    "normalized_text",
+    "text_normalization_version",
+    "surfaces",
+)
+_EXTRACTION_SOURCE_FIELDS = ("locator_version", "text_source_path", "text_locator")
+
+
+def _keeps_stored_extraction(att: dict[str, Any], existing: dict[str, Any]) -> bool:
+    """Return whether the stored result stays because the new row has none for the same content."""
+    if att.get("extracted_text") or _attachment_content_differs(att, existing):
+        return False
+    return bool(existing.get("extracted_text")) or (
+        existing.get("extraction_state") == "image_embedding_only" and att.get("extraction_state") != "image_embedding_only"
+    )
+
+
+def _with_stored_extraction(att: dict[str, Any], existing: dict[str, Any]) -> dict[str, Any]:
+    """Return the new metadata row with the stored extraction result and the identity it was stored under."""
+    kept = {field: existing.get(field) for field in (*_EXTRACTION_RESULT_FIELDS, *_EXTRACTION_SOURCE_FIELDS)}
+    if att.get("extraction_state") and kept["extraction_state"] in (None, "", "extraction_failed"):
+        kept |= {"extraction_state": "text_extracted", "failure_reason": ""}
+        kept["evidence_strength"] = kept["evidence_strength"] or "strong_text"
+    if existing.get("attachment_id"):
+        kept |= {"attachment_id": existing["attachment_id"], "content_sha256": _attachment_sha(existing)}
+    return {**att, **kept}
+
+
+def merge_stored_attachments(
+    attachments: list[dict[str, Any]], existing_attachments: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], bool]]:
+    """Merge new attachment rows with the stored ones, followed by stored files the new copy does not list.
+
+    Each row is returned with a flag that tells whether it carries the stored extraction result.
+    """
+    matched, unmatched = _matched_existing_attachments(attachments, existing_attachments)
+    merged = [_merged_attachment(att, existing) for att, existing in zip(attachments, matched, strict=True)]
+    return merged + [(dict(att), True) for att in unmatched if _is_irreplaceable(att)]
+
+
+def _merged_attachment(att: dict[str, Any], existing: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Merge one new row with its stored predecessor."""
+    if _attachment_content_differs(att, existing):
+        return dict(att), False
+    if _keeps_stored_extraction(att, existing):
+        return _with_stored_extraction(att, existing), True
+    merged = dict(att)
+    if not _attachment_sha(att) and _attachment_sha(existing):
+        merged |= {"attachment_id": existing.get("attachment_id"), "content_sha256": _attachment_sha(existing)}
+    return merged, False
+
+
+def _attachment_persistence_rows(email_uid: str, att: dict[str, Any], existing: dict[str, Any]) -> tuple[object, ...]:
+    """Convert an attachment into its normalized row for replacement persistence."""
+    if _attachment_content_differs(att, existing):
+        existing = {}
+    att, _kept = _merged_attachment(att, existing)
+    if att.get("extracted_text"):
+        existing = {field: value for field in _EXTRACTION_SOURCE_FIELDS if (value := existing.get(field))}
     attachment_id, content_sha256 = ensure_attachment_identity(att)
-    if att.get("failure_reason") == "attachment_payload_unresolved" and existing.get("extracted_text"):
-        # The export still has no payload, but the text was recovered from another source: keep it usable.
-        stored_state = str(existing.get("extraction_state") or "")
-        att = {
-            **att,
-            "extraction_state": stored_state if stored_state not in ("", "extraction_failed") else "text_extracted",
-            "evidence_strength": existing.get("evidence_strength") or "strong_text",
-            "failure_reason": "",
-            "surfaces": None,
-        }
     extracted_text = str(_attachment_value(att, existing, "extracted_text"))
     normalized_text = str(_attachment_value(att, existing, "normalized_text"))
     if extracted_text and not normalized_text:
@@ -603,7 +684,7 @@ def _attachment_persistence_rows(
         normalization_version = ATTACHMENT_TEXT_NORMALIZATION_VERSION
     text_locator = _attachment_value(att, existing, "text_locator", {})
     ocr_used = _attachment_ocr_used(att, existing)
-    row = (
+    return (
         email_uid,
         att.get("name", ""),
         attachment_id,
@@ -627,20 +708,6 @@ def _attachment_persistence_rows(
         _attachment_value(att, existing, "text_source_path"),
         json.dumps(text_locator, ensure_ascii=False),
     )
-    surfaces = attachment_surface_rows_for_attachment(
-        email_uid=email_uid,
-        attachment_name=str(att.get("name", "") or ""),
-        attachment_id=attachment_id,
-        extracted_text=extracted_text,
-        normalized_text=normalized_text,
-        text_locator=text_locator,
-        extraction_state=str(_attachment_value(att, existing, "extraction_state")),
-        evidence_strength=str(_attachment_value(att, existing, "evidence_strength")),
-        ocr_used=ocr_used,
-        ocr_confidence=float(_attachment_value(att, existing, "ocr_confidence", 0.0)),
-        surfaces=_attachment_value(att, existing, "surfaces", None),
-    )
-    return row, surfaces
 
 
 def replace_v7_categories(cur: sqlite3.Cursor, email: Message) -> None:
@@ -654,26 +721,30 @@ def replace_v7_categories(cur: sqlite3.Cursor, email: Message) -> None:
         )
 
 
-def replace_v7_attachments(cur: sqlite3.Cursor, email: Message, existing_attachments: list[dict[str, Any]]) -> None:
-    """Replace v7 attachments while preserving extraction metadata from *existing_attachments*."""
-    existing_by_key, existing_by_id = _attachment_existing_indexes(existing_attachments)
+def replace_v7_attachments(
+    cur: sqlite3.Cursor, email: Message, existing_attachments: list[dict[str, Any]], *, keep_unlisted: bool
+) -> None:
+    """Replace v7 attachments while preserving extraction metadata from *existing_attachments*.
+
+    ``keep_unlisted`` retains stored files with content that this copy of the message does not list.
+    """
     cur.execute("DELETE FROM attachment_surfaces WHERE email_uid = ?", (email.uid,))
     cur.execute("DELETE FROM attachments WHERE email_uid = ?", (email.uid,))
-    attachments = getattr(email, "attachments", []) or []
+    attachments = list(getattr(email, "attachments", []) or [])
+    matched, unmatched = _matched_existing_attachments(attachments, existing_attachments)
+    if keep_unlisted:
+        kept = [att for att in unmatched if _is_irreplaceable(att)]
+        attachments, matched = attachments + kept, matched + kept
     if not attachments:
         return
-    attachment_rows: list[tuple[object, ...]] = []
-    surface_rows: list[tuple] = []
-    for attachment in attachments:
-        attachment_id, _content_sha256 = ensure_attachment_identity(attachment)
-        existing = existing_by_key.get(_attachment_key(attachment)) or existing_by_id.get(attachment_id, {})
-        row, surfaces = _attachment_persistence_rows(email.uid, attachment, existing)
-        attachment_rows.append(row)
-        surface_rows.extend(surfaces)
-    _insert_v7_attachments(cur, attachment_rows, surface_rows)
+    rows = [
+        _attachment_persistence_rows(email.uid, attachment, existing)
+        for attachment, existing in zip(attachments, matched, strict=True)
+    ]
+    _insert_v7_attachments(cur, rows)
 
 
-def _insert_v7_attachments(cur: sqlite3.Cursor, attachment_rows: list[tuple[object, ...]], surface_rows: list[tuple]) -> None:
+def _insert_v7_attachments(cur: sqlite3.Cursor, attachment_rows: list[tuple[object, ...]]) -> None:
     """Insert v7 attachments while preserving the invariants of database lifecycle management."""
     cur.executemany(
         "INSERT INTO attachments(email_uid, name, attachment_id, mime_type, size, content_sha256, content_id, "
@@ -682,25 +753,31 @@ def _insert_v7_attachments(cur: sqlite3.Cursor, attachment_rows: list[tuple[obje
         "text_source_path, text_locator_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         attachment_rows,
     )
-    if surface_rows:
-        cur.executemany(
-            "INSERT OR REPLACE INTO attachment_surfaces("
-            "surface_id, attachment_id, email_uid, attachment_name, surface_kind, origin_kind, text, normalized_text, "
-            "alignment_map_json, language, language_confidence, ocr_confidence, surface_hash, locator_json, quality_json"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            surface_rows,
-        )
+
+
+_V7_COLUMNS = (
+    "categories",
+    "thread_topic",
+    "inference_classification",
+    "is_calendar_message",
+    "references_json",
+    "meeting_data_json",
+    "exchange_extracted_links_json",
+    "exchange_extracted_emails_json",
+    "exchange_extracted_contacts_json",
+    "exchange_extracted_meetings_json",
+)
 
 
 def update_v7_email_row(cur: sqlite3.Cursor, email: Message) -> bool:
-    """Update v7 email row while preserving the invariants of database lifecycle management."""
+    """Write the metadata of a message that was read again; what the new copy lacks stays as stored."""
+    stored = cur.execute(f"SELECT {', '.join(_V7_COLUMNS)} FROM emails WHERE uid = ?", (email.uid,)).fetchone()  # nosec B608
+    if stored is None:
+        return False
+    values = build_v7_email_update_row(email)[:-1]
+    kept = [old if new in (None, "", 0, "[]", "{}") else new for new, old in zip(values, stored, strict=True)]
     cur.execute(
-        """UPDATE emails
-           SET categories = ?, thread_topic = ?, inference_classification = ?,
-               is_calendar_message = ?, references_json = ?, meeting_data_json = ?,
-               exchange_extracted_links_json = ?, exchange_extracted_emails_json = ?,
-               exchange_extracted_contacts_json = ?, exchange_extracted_meetings_json = ?
-         WHERE uid = ?""",
-        build_v7_email_update_row(email),
+        f"UPDATE emails SET {', '.join(f'{column} = ?' for column in _V7_COLUMNS)} WHERE uid = ?",  # nosec B608
+        (*kept, email.uid),
     )
-    return cur.rowcount > 0
+    return True

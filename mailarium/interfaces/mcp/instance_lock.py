@@ -1,4 +1,4 @@
-"""Process-wide exclusive lock that keeps one MCP server per configured archive."""
+"""Process-wide exclusive lock that keeps one MCP server per archive folder."""
 
 from __future__ import annotations
 
@@ -14,18 +14,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _lock_fd: TextIO | None = None  # module-level mutable singleton, not a constant
-
-
-def _is_stale_lock_pid(existing_pid: str) -> bool:
-    """Return whether a lock PID no longer identifies a live process."""
-    if not existing_pid or existing_pid == "unknown":
-        return False
-
-    try:
-        os.kill(int(existing_pid), 0)  # signal 0 = existence check
-    except OSError, ValueError:
-        return True
-    return False
 
 
 def acquire_instance_lock(state: McpRuntimeState) -> None:
@@ -51,36 +39,18 @@ def acquire_instance_lock(state: McpRuntimeState) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        # A dead holder releases its flock, so a failed lock always means a live one.
         try:
             fd.seek(0)
             existing_pid = fd.read().strip()
         except OSError, ValueError:
             existing_pid = "unknown"
-
-        # Check if the locking process is still alive.  A stale lock from
-        # a crashed server should not block startup.
-        stale = _is_stale_lock_pid(existing_pid)
-
-        if stale:
-            logger.warning(
-                "Stale lock from dead process (PID %s) - reclaiming lock.",
-                existing_pid,
-            )
-            fd.close()
-            fd = open(lock_path, "r+", encoding="utf-8")
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                logger.error("Failed to reclaim stale lock.")
-                fd.close()
-                raise SystemExit(1) from None
-        else:
-            logger.error(
-                "Another MCP server instance is already running (PID %s). Only one instance can access the database at a time.",
-                existing_pid,
-            )
-            fd.close()
-            raise SystemExit(1) from None
+        logger.error(
+            "Another MCP server instance is already running (PID %s). Only one instance can access the database at a time.",
+            existing_pid,
+        )
+        fd.close()
+        raise SystemExit(1) from None
 
     fd.seek(0)
     fd.truncate()

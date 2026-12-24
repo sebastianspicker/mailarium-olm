@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
-from .schema.tables import init_schema
+from .schema.tables import init_schema, require_supported_schema
 
 
 class ArchiveConnection:
@@ -34,13 +35,45 @@ class ArchiveConnection:
                     Path(self.path).parent.mkdir(parents=True, exist_ok=True)
                 timeout = max(self.busy_timeout_ms / 1000.0, 0.1)
                 connection = sqlite3.connect(self.path, check_same_thread=False, timeout=timeout)
-                connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
-                connection.execute("PRAGMA foreign_keys=ON")
-                connection.row_factory = sqlite3.Row
-                init_schema(connection)
+                try:
+                    self._configure(connection)
+                except BaseException:
+                    connection.close()
+                    raise
                 self._connection = connection
         return self._connection
+
+    def _configure(self, connection: sqlite3.Connection) -> None:
+        """Apply the archive's SQLite settings and bring its schema up to date."""
+        # Switching the journal mode writes to the file, so an unsupported archive is refused before that.
+        require_supported_schema(connection)
+        self._enable_wal(connection)
+        connection.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.row_factory = sqlite3.Row
+        init_schema(connection)
+
+    def _enable_wal(self, connection: sqlite3.Connection) -> None:
+        """Switch to write-ahead logging, retrying because SQLite does not wait when two processes switch at once."""
+        deadline = time.monotonic() + self.busy_timeout_ms / 1000.0
+        while True:
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    @property
+    def in_transaction(self) -> bool:
+        """Return whether an already opened connection has an open transaction."""
+        return self._connection is not None and self._connection.in_transaction
+
+    def rollback(self) -> None:
+        """Discard the open transaction, if any, without opening the connection."""
+        if self._connection is not None:
+            self._connection.rollback()
 
     def close(self) -> None:
         """Release the connection; the instance can be opened again later."""

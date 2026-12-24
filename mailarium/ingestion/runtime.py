@@ -139,7 +139,8 @@ def initialize_ingest_runtime(request: IngestRequest, dependencies: ProductionIn
         email_db=email_db,
         control_db=control_db,
         checkpoint_store=control_db or email_db,
-        bookkeeping_db=control_db or email_db,
+        # Run start and end must be recorded, so they wait for a lock; only mid-run progress may be skipped.
+        bookkeeping_db=email_db,
         entity_extractor=entity_extractor,
         attachment_extractor=extractors[0],
         attachment_ocr_extractor=extractors[1],

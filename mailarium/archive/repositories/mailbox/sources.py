@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from mailarium.model.mailbox_models import MailboxMessageRecord
 
+from ...locking import archive_repository
 from .rows import (
     _complete_refresh_cursor,
     _copy_remote_identity,
@@ -24,6 +26,7 @@ from .rows import (
 from .session import MailboxSessionRepository
 
 
+@archive_repository
 class MailboxSourceRepository(MailboxSessionRepository):
     """Source identities, identity history, and synchronization cursors."""
 
@@ -183,6 +186,7 @@ class MailboxSourceRepository(MailboxSessionRepository):
         new_change_key: str,
         destination_folder_id: str,
         copy: bool = False,
+        metadata_updates: Mapping[str, Any] | None = None,
     ) -> None:
         """Persist an EWS move/copy identity result while retaining the old identity."""
         with self._write() as cur:
@@ -195,6 +199,7 @@ class MailboxSourceRepository(MailboxSessionRepository):
             metadata_json = _remote_identity_metadata(
                 row,
                 self._current_sync_generation(cur, account_id, destination_folder_id),
+                metadata_updates,
             )
             _ensure_identity_destination_folder(cur, account_id, destination_folder_id, source)
             _record_identity_history(cur, account_id, source, old_remote_item_id, row)
@@ -213,6 +218,36 @@ class MailboxSourceRepository(MailboxSessionRepository):
                     new_change_key,
                     metadata_json,
                 )
+
+    def stamp_generation(self, account_id: str, source: str, remote_item_ids: Iterable[str], generation: int) -> None:
+        """Record that the server still lists these known items, without storing anything else about them."""
+        with self._write() as cur:
+            for remote_item_id in remote_item_ids:
+                key = (account_id, source, remote_item_id)
+                row = cur.execute(
+                    "SELECT * FROM email_sources WHERE account_id=? AND source=? AND remote_item_id=? AND is_tombstone=0", key
+                ).fetchone()
+                if row is not None:
+                    cur.execute(
+                        "UPDATE email_sources SET metadata_json=? WHERE account_id=? AND source=? AND remote_item_id=?",
+                        (_remote_identity_metadata(row, generation), *key),
+                    )
+
+    def items_with_postponed_content(
+        self, account_id: str, folder_id: str, *, max_bytes: int, limit: int
+    ) -> dict[str, frozenset[str]]:
+        """Map live EWS items to their attachments that an earlier sync postponed and that now fit *max_bytes*."""
+        rows = self.conn.execute(
+            "SELECT s.remote_item_id AS remote_item_id, a.name AS name FROM email_sources s "
+            "JOIN attachments a ON a.email_uid=s.canonical_email_uid "
+            "WHERE s.account_id=? AND s.folder_id=? AND s.source='ews' AND s.is_tombstone=0 "
+            "AND a.failure_reason='attachment_content_exceeds_sync_budget' AND a.size<=? ORDER BY s.remote_item_id LIMIT ?",
+            (account_id, folder_id, max_bytes, limit),
+        )
+        waiting: dict[str, set[str]] = {}
+        for row in rows:
+            waiting.setdefault(str(row["remote_item_id"]), set()).add(str(row["name"]))
+        return {item_id: frozenset(names) for item_id, names in waiting.items()}
 
     def tombstone_source(
         self,
@@ -291,6 +326,22 @@ class MailboxSourceRepository(MailboxSessionRepository):
             "SELECT * FROM email_sources WHERE account_id=? AND folder_id=? AND source=? AND remote_item_id=? AND is_tombstone=0",
             (account_id, folder_id, source, remote_item_id),
         ).fetchone()
+
+    def target_message(self, account_id: str, remote_item_id: str) -> dict[str, Any] | None:
+        """Describe the archived message behind one EWS item, or return None when the archive has none."""
+        row = self.conn.execute(
+            "SELECT e.uid,e.subject,e.sender_name,e.sender_email,e.date,e.body_text FROM email_sources s "
+            "JOIN emails e ON e.uid=s.canonical_email_uid "
+            "WHERE s.account_id=? AND s.source='ews' AND s.remote_item_id=? ORDER BY s.is_tombstone LIMIT 1",
+            (account_id, remote_item_id),
+        ).fetchone()
+        if row is None:
+            return None
+        recipients: dict[str, list[str]] = {"to": [], "cc": [], "bcc": []}
+        for value in self.conn.execute("SELECT type,address FROM recipients WHERE email_uid=? ORDER BY address", (row["uid"],)):
+            recipients.setdefault(str(value["type"]), []).append(str(value["address"]))
+        names = self.conn.execute("SELECT name FROM attachments WHERE email_uid=? ORDER BY name", (row["uid"],))
+        return {**dict(row), **recipients, "attachments": [str(value["name"] or "unnamed") for value in names]}
 
     def has_remote_item(self, account_id: str, source: str, remote_item_id: str) -> bool:
         """Return whether any source row, live or tombstoned, records one remote item."""

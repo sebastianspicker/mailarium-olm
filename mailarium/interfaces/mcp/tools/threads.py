@@ -14,6 +14,13 @@ from .utils import ToolDepsProto, json_error, json_response, run_with_db
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
+# Above any real conversation, so a thread is counted in full before it is cut to a page.
+_ALL_THREAD_EMAILS = 100_000
+# Emails of one thread that the summary and extraction tools read.
+_ANALYZED_THREAD_EMAILS = 50
+# Characters of one body that they read.
+_ANALYZED_BODY_CHARS = 50_000
+
 
 def register(mcp: Any, deps: ToolDepsProto) -> None:
     """Register thread intelligence tools."""
@@ -30,11 +37,12 @@ def _analysis_results(
     days: int | None,
     recent_query: str,
     recent_top_k: int,
-) -> tuple[list[Any], bool] | None:
-    """Load either one conversation or a bounded recent-search result set."""
+) -> tuple[list[Any], int | None] | None:
+    """Load either one conversation, with its full email count, or a bounded recent-search result set."""
     retriever = deps.get_retriever()
     if conversation_id:
-        return retriever.search_by_thread(conversation_id=conversation_id, top_k=50), True
+        thread = retriever.search_by_thread(conversation_id=conversation_id, top_k=_ALL_THREAD_EMAILS)
+        return thread[:_ANALYZED_THREAD_EMAILS], len(thread)
     if days:
         cutoff = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%d")
         return (
@@ -43,9 +51,25 @@ def _analysis_results(
                 top_k=recent_top_k,
                 date_from=cutoff,
             ),
-            False,
+            None,
         )
     return None
+
+
+def _analysis_texts(deps: ToolDepsProto, results: list[Any]) -> tuple[list[str], bool]:
+    """Return the text to analyze for each hit, and whether any was cut.
+
+    An email hit carries only one indexed chunk, so its complete stored body is read, once per email.
+    """
+    db = deps.get_archive_database()
+    uids = [str(result.metadata.get("uid") or "") for result in results]
+    unread = db.queries.body_texts(list(dict.fromkeys(uids))) if db else {}
+    stored = set(unread)
+    texts: list[str] = []
+    for uid, result in zip(uids, results, strict=True):
+        is_attachment = str(result.metadata.get("is_attachment") or "").casefold() == "true"
+        texts.append(result.text or "" if is_attachment or uid not in stored else unread.pop(uid, ""))
+    return [deps.sanitize(text[:_ANALYZED_BODY_CHARS]) for text in texts], any(len(text) > _ANALYZED_BODY_CHARS for text in texts)
 
 
 def _thread_analysis_payload(
@@ -70,18 +94,28 @@ def _thread_analysis_payload(
     )
     if selection is None:
         return json_error(missing_scope_error)
-    results, is_thread = selection
-    if is_thread and not results:
+    results, thread_total = selection
+    if thread_total == 0:
         return json_error("No emails found for this thread.")
 
     from mailarium.investigation.thread_intelligence import ThreadAnalyzer
 
     analyzer = ThreadAnalyzer()
     extracted: list[Any] = []
-    for result in results:
-        extracted.extend(extract(analyzer, deps.sanitize(result.text or ""), result.metadata))
+    texts, cut = _analysis_texts(deps, results)
+    for result, text in zip(results, texts, strict=True):
+        extracted.extend(extract(analyzer, text, result.metadata))
     items = [serialize(item) for item in extracted[:limit]]
-    return json_response({"count": len(items), "items": items})
+    payload: dict[str, Any] = {"count": len(items), "items": items, "total_items": len(extracted)}
+    truncated = cut or len(extracted) > len(items)
+    if thread_total is not None:
+        payload["total_emails"] = thread_total
+        truncated = truncated or thread_total > len(results)
+    else:  # a search over the last days: at the cap there may be more emails that nobody read
+        payload["hits_read"] = len(results)
+        truncated = truncated or len(results) >= recent_top_k
+    payload["truncated"] = truncated
+    return json_response(payload)
 
 
 def _extract_action_items(analyzer: Any, text: str, metadata: dict[str, Any]) -> list[Any]:
@@ -120,15 +154,27 @@ def _decision_payload(item: Any) -> dict[str, Any]:
     }
 
 
+def _sanitized(deps: ToolDepsProto, value: Any) -> Any:
+    """Strip control characters from every string of a thread payload."""
+    if isinstance(value, str):
+        return deps.sanitize(value)
+    if isinstance(value, dict):
+        return {key: _sanitized(deps, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitized(deps, item) for item in value]
+    return value
+
+
 def _register_thread_lookup_tool(mcp: Any, deps: ToolDepsProto) -> None:
     """Register the thread lookup tool without coupling it to sibling tool modules."""
 
     @mcp.tool(name="email_thread_lookup", annotations=deps.tool_annotations("Thread Lookup"))
     async def email_thread_lookup(params: EmailThreadLookupInput) -> str:
-        """Retrieve all emails in a thread by conversation_id or thread_topic.
+        """Retrieve the emails in a thread by conversation_id or thread_topic.
 
         Provide exactly one: conversation_id (from search result metadata)
-        or thread_topic (from OLM metadata). Returns all thread emails sorted by date.
+        or thread_topic (from OLM metadata). Emails are sorted by date; while
+        truncated is true, raise offset to read further.
         """
         if params.conversation_id:
             conv_id: str = params.conversation_id
@@ -137,26 +183,36 @@ def _register_thread_lookup_tool(mcp: Any, deps: ToolDepsProto) -> None:
                 retriever = deps.get_retriever()
                 results = retriever.search_by_thread(
                     conversation_id=conv_id,
-                    top_k=params.limit,
+                    top_k=_ALL_THREAD_EMAILS,
                 )
                 payload = serialize_results(
                     retriever.settings,
                     conv_id,
-                    results,
+                    results[params.offset : params.offset + params.limit],
                 )
                 payload["conversation_id"] = conv_id
-                return json_response(payload)
+                payload["total_emails"] = len(results)
+                payload["offset"] = params.offset
+                payload["truncated"] = params.offset + payload["returned_count"] < len(results)
+                return json_response(_sanitized(deps, payload))
 
             return await deps.offload(_run)
 
         def _work(db: ArchiveDatabase) -> str:
-            emails = db.queries.thread_by_topic(params.thread_topic or "", limit=params.limit)
+            thread = db.queries.thread_by_topic(params.thread_topic or "", limit=_ALL_THREAD_EMAILS)
+            emails = thread[params.offset : params.offset + params.limit]
             return json_response(
-                {
-                    "thread_topic": params.thread_topic,
-                    "emails": emails,
-                    "count": len(emails),
-                }
+                _sanitized(
+                    deps,
+                    {
+                        "thread_topic": params.thread_topic,
+                        "emails": emails,
+                        "count": len(emails),
+                        "total_emails": len(thread),
+                        "offset": params.offset,
+                        "truncated": params.offset + len(emails) < len(thread),
+                    },
+                )
             )
 
         return await run_with_db(deps, _work)
@@ -170,28 +226,31 @@ def _register_thread_summary_tool(mcp: Any, deps: ToolDepsProto) -> None:
         """Summarize a conversation thread using extractive summarization.
 
         Selects the most important sentences from the thread based on
-        TF-IDF scoring with position bias.
+        TF-IDF scoring with position bias. Reads the first 50 emails by date;
+        truncated marks a longer thread.
         """
 
         def _run():
             retriever = deps.get_retriever()
-            results = retriever.search_by_thread(
+            thread = retriever.search_by_thread(
                 conversation_id=params.conversation_id,
-                top_k=50,
+                top_k=_ALL_THREAD_EMAILS,
             )
+            results = thread[:_ANALYZED_THREAD_EMAILS]
             if not results:
                 return json_error(f"No emails found for thread: {params.conversation_id}")
 
+            texts, cut = _analysis_texts(deps, results)
             emails = [
                 {
-                    "clean_body": deps.sanitize(r.text or ""),
+                    "clean_body": text,
                     "sender_email": r.metadata.get("sender_email", ""),
                     "sender_name": r.metadata.get("sender_name", ""),
                     "date": r.metadata.get("date", ""),
                     "uid": r.metadata.get("uid", ""),
                     "subject": r.metadata.get("subject", ""),
                 }
-                for r in results
+                for r, text in zip(results, texts, strict=True)
             ]
 
             from mailarium.investigation.thread_summarizer import summarize_thread
@@ -203,6 +262,8 @@ def _register_thread_summary_tool(mcp: Any, deps: ToolDepsProto) -> None:
                 {
                     "conversation_id": params.conversation_id,
                     "email_count": len(emails),
+                    "total_emails": len(thread),
+                    "truncated": cut or len(thread) > len(emails),
                     "participants": participants,
                     "date_range": {"first": min(dates), "last": max(dates)} if dates else {},
                     "summary": summary,

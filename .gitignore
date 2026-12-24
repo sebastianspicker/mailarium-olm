@@ -53,6 +53,10 @@ bandit-report.*
 *.rej
 *.jsonl
 *.ndjson
+*.eml
+*.mbox
+*.msg
+*.pst
 *.har
 .tmp/
 tmp/

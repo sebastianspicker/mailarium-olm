@@ -4,28 +4,25 @@ from __future__ import annotations
 
 import os
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from mailarium.model.attachment_identity import ensure_attachment_identity
-from mailarium.platform.settings import get_settings
+from mailarium.model.attachment_identity import attachment_chunk_token
 
 from ..chunker import chunk_attachment
+from ..context import IngestCounters
 from ..ingest_embed_pipeline import _attachment_completion_status
-from ..maintenance import _delete_chunk_ids
+from ..maintenance import _delete_chunk_ids, _maintenance_sqlite_path
 from ..olm.parser import parse_olm
 from ..olm.xml_helpers import MAX_ATTACHMENT_BYTES
-from .extract import attachment_ocr_available_for, classify_text_extraction_state, extract_attachment_text_ocr, extract_text
+from .extract import classify_text_extraction_state, extract_attachment_text_ocr, extract_text_with_reason
 from .processing import (
-    _attachment_parent_metadata,
     _attachments_safe_for_stale_cleanup,
     _indexed_attachment_contents,
-    _mailbox_attachment_locator,
     _normalize_unprocessed_attachments,
-    _set_attachment_evidence,
-    _set_extracted_attachment_text_evidence,
-    _textless_attachment_state_with_ocr,
+    _process_attachment,
 )
 
 if TYPE_CHECKING:
@@ -93,6 +90,7 @@ class _ReprocessRuntime:
     pending_emails: list[Any]
     pending_completion_rows: list[dict[str, object]]
     pending_delete_ids: set[str]
+    extraction: Any = field(default_factory=lambda: _extraction_runtime())
 
 
 def _select_reprocess_uids(email_db: ArchiveDatabase, *, force: bool, overlay_dir: str | None = None) -> set[str]:
@@ -122,14 +120,14 @@ def _initialize_reprocess_runtime(request: _ReprocessRequest) -> _ReprocessRunti
     from mailarium.archive import open_archive_database
     from mailarium.retrieval.embedder import EmailEmbedder
 
-    settings = get_settings()
-    email_db = open_archive_database(request.sqlite_path or settings.sqlite_path)
+    sqlite_path = _maintenance_sqlite_path(request.sqlite_path)
+    email_db = open_archive_database(sqlite_path)
     embedder = None
     try:
         embedder = EmailEmbedder(
             email_db,
             vector_index_path=request.vector_index_path,
-            sqlite_path=request.sqlite_path or settings.sqlite_path,
+            sqlite_path=sqlite_path,
         )
         return _ReprocessRuntime(
             request=request,
@@ -151,35 +149,21 @@ def _initialize_reprocess_runtime(request: _ReprocessRequest) -> _ReprocessRunti
         raise
 
 
-def _set_reprocessed_attachment_failure(
-    email: Any,
-    *,
-    att_index: int,
-    filename: str,
-    attachment_id: str,
-    content_sha256: str,
-    state: str,
-    reason: str | None,
-) -> None:
-    """Record extraction failure metadata without inventing searchable text."""
-    _set_attachment_evidence(
-        email,
-        att_index=att_index,
-        extraction_state=state,
-        evidence_strength="weak_reference",
-        ocr_used=False,
-        failure_reason=reason,
-        text_locator=_mailbox_attachment_locator(
-            email_uid=email.uid,
-            att_index=att_index,
-            filename=filename,
-            extraction_state=state,
-            attachment_id=attachment_id,
-            content_sha256=content_sha256,
-        ),
-        attachment_id=attachment_id,
-        content_sha256=content_sha256,
-        locator_version=2,
+def _extraction_runtime() -> Any:
+    """Build the part of an ingest runtime that attachment processing uses, with image embedding off."""
+    return SimpleNamespace(
+        attachment_extractor=extract_text_with_reason,
+        attachment_ocr_extractor=extract_attachment_text_ocr,
+        classify_text_state=classify_text_extraction_state,
+        image_embedder=None,
+        image_matcher=None,
+        embedder=True,  # only its presence matters: chunks are collected in pending_chunks
+        dependencies=SimpleNamespace(chunk_attachment=chunk_attachment),
+        counters=IngestCounters(),
+        pending_chunks=[],
+        content_hashes=set(),
+        surface_mix={},
+        format_failures={},
     )
 
 
@@ -190,61 +174,15 @@ def _extract_reprocessed_attachment(
     filename: str,
     content: bytes,
 ) -> list[Any]:
-    """Re-extract one attachment and create replacement chunks when text is usable."""
-    attachments = getattr(email, "attachments", None) or []
-    metadata = attachments[att_index] if 0 <= att_index < len(attachments) else {}
-    mime_type = str((metadata or {}).get("mime_type") or "")
-    attachment_id, content_sha256 = ensure_attachment_identity(metadata, content_bytes=content)
-    text = extract_text(filename, content, mime_type=mime_type)
-    ocr_used = False
-    state, reason = "text_extracted", None
-    if not text:
-        text = extract_attachment_text_ocr(filename, content)
-        ocr_used = bool(text)
-    if not text:
-        state, reason = _textless_attachment_state_with_ocr(
-            filename=filename,
-            mime_type=mime_type,
-            ocr_attempted=True,
-            ocr_available=attachment_ocr_available_for(filename, mime_type=mime_type),
-        )
-        _set_reprocessed_attachment_failure(
-            email,
-            att_index=att_index,
-            filename=filename,
-            attachment_id=attachment_id,
-            content_sha256=content_sha256,
-            state=state,
-            reason=reason,
-        )
-        return []
-    state = classify_text_extraction_state(filename, text, ocr_used=ocr_used)
-    normalized = _set_extracted_attachment_text_evidence(
-        email,
-        att_index=att_index,
-        filename=filename,
-        attachment_id=attachment_id,
-        content_sha256=content_sha256,
-        text=text,
-        state=state,
-        ocr_used=ocr_used,
-    )
-    runtime.progress.recovered_attachments += 1
-    runtime.progress.ocr_recovered += int(ocr_used)
-    return chunk_attachment(
-        email.uid,
-        filename,
-        text,
-        # The full email dict would copy every body and attachment text into each chunk's metadata.
-        _attachment_parent_metadata(email, email.to_dict()),
-        att_index=att_index,
-        attachment_id=attachment_id,
-        content_sha256=content_sha256,
-        normalized_text=normalized,
-        extraction_state=state,
-        evidence_strength="strong_text",
-        ocr_used=ocr_used,
-    )
+    """Re-extract one attachment as an ingest does and return its replacement chunks."""
+    extraction = getattr(runtime, "extraction", None) or _extraction_runtime()
+    ocr_before = extraction.counters.ocr_only
+    _process_attachment(extraction, email, email.to_dict(), att_index, filename, content)
+    chunks = list(extraction.pending_chunks)
+    extraction.pending_chunks.clear()
+    runtime.progress.recovered_attachments += int(bool(chunks))
+    runtime.progress.ocr_recovered += extraction.counters.ocr_only - ocr_before
+    return chunks
 
 
 def _overlay_attachment_contents(runtime: _ReprocessRuntime, email: Any) -> list[tuple[int, str, bytes]]:
@@ -296,14 +234,35 @@ def _reprocess_completion_row(runtime: _ReprocessRuntime, email: Any, chunk_coun
 def _queue_reprocessed_email(runtime: _ReprocessRuntime, email: Any, chunks: list[Any]) -> None:
     """Queue replacement chunks and stale IDs for one reprocessed email."""
     _normalize_unprocessed_attachments(email, extraction_requested=True)
-    old_ids = runtime.attachment_ids_by_uid.get(email.uid, [])
+    safe_cleanup = _attachments_safe_for_stale_cleanup(email)
+    merged = runtime.email_db.attachments.merged_with_stored(email.uid, email.attachments)
+    email.attachments = [attachment for attachment, _kept in merged]
+    old_ids = set(runtime.attachment_ids_by_uid.get(email.uid, []))
     new_ids = {str(chunk.chunk_id) for chunk in chunks if str(getattr(chunk, "chunk_id", "") or "")}
-    if old_ids and _attachments_safe_for_stale_cleanup(email):
-        runtime.pending_delete_ids.update(chunk_id for chunk_id in old_ids if chunk_id not in new_ids)
+    stale_ids = _stale_attachment_chunk_ids(email.uid, old_ids - new_ids, merged) if safe_cleanup else set()
+    runtime.pending_delete_ids.update(stale_ids)
     runtime.pending_chunks.extend(chunks)
     runtime.pending_emails.append(email)
-    runtime.pending_completion_rows.append(_reprocess_completion_row(runtime, email, len(chunks)))
+    runtime.pending_completion_rows.append(_reprocess_completion_row(runtime, email, len((old_ids | new_ids) - stale_ids)))
     runtime.progress.updated += 1
+
+
+def _stale_attachment_chunk_ids(email_uid: str, candidate_ids: set[str], merged: list[tuple[dict, bool]]) -> set[str]:
+    """Return the old chunks that no longer belong to a stored text.
+
+    A kept row without a payload hash gives no reliable link to its chunks, so then nothing is stale.
+    """
+    kept = [(index, attachment) for index, (attachment, is_kept) in enumerate(merged) if is_kept]
+    if not all(attachment.get("content_sha256") for _index, attachment in kept):
+        return set()
+    kept_prefixes = tuple(
+        f"{email_uid}__att_"
+        + attachment_chunk_token(
+            attachment_id=str(attachment["attachment_id"]), filename=str(attachment.get("name") or ""), att_index=index
+        )
+        for index, attachment in kept
+    )
+    return {chunk_id for chunk_id in candidate_ids if not chunk_id.startswith(kept_prefixes)}
 
 
 def _flush_reprocess_batch(runtime: _ReprocessRuntime) -> None:
@@ -397,7 +356,8 @@ def reprocess_degraded_attachments(
     try:
         if not runtime.target_uids:
             return {"updated": 0, "total_candidates": 0, "message": "No degraded attachment rows require reprocessing."}
-        _run_attachment_reprocessing(runtime)
+        with runtime.embedder.defer_checkpoints():  # the vector index is published once, at the end
+            _run_attachment_reprocessing(runtime)
         return _reprocess_result(runtime)
     finally:
         _close_reprocess_runtime(runtime)

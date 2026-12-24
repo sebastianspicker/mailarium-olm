@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
+import zipfile
 from typing import Any
 
 from mailarium.interfaces.presentation import serialize_results
 from mailarium.investigation.answer_context import build_answer_context_payload
 from mailarium.model.message_formatting import format_triage_results
 from mailarium.platform.repo_paths import normalize_local_path
+from mailarium.retrieval.scan_session import search_unseen
 
 from ..models.answer_context import EmailAnswerContextInput
 from ..models.search import EmailIngestInput, EmailSearchStructuredInput, EmailTriageInput, ListSendersInput
-from .utils import ToolDepsProto, json_error, json_response, run_with_retriever
+from .utils import ToolDepsProto, json_error, json_response, run_exclusive_job, run_with_retriever, scan_response
+
+logger = logging.getLogger(__name__)
 
 _FILTER_FIELDS = [
     "sender",
@@ -87,7 +93,9 @@ def _add_expansion_diagnostics(debug: dict[str, Any], diagnostics: dict[str, Any
 
 
 def _add_semantic_filter_diagnostics(debug: dict[str, Any], diagnostics: dict[str, Any]) -> None:
-    """Copy semantic-filter counts and errors when available."""
+    """Copy semantic-filter counts and errors, and whether the filters may have left matches out."""
+    if debug.get("results_may_be_incomplete"):
+        diagnostics["results_may_be_incomplete"] = True
     if "semantic_filter_uid_count" in debug:
         diagnostics["semantic_filter_uid_count"] = int(debug.get("semantic_filter_uid_count") or 0)
     errors = debug.get("semantic_filter_errors")
@@ -135,7 +143,9 @@ def _structured_filters(params: EmailSearchStructuredInput) -> dict[str, Any]:
 
 
 async def _answer_context(deps: ToolDepsProto, params: EmailAnswerContextInput) -> str:
-    return json_response(await build_answer_context_payload(deps, params))
+    payload = await build_answer_context_payload(deps, params)
+    # A missing archive arrives from the offload as the ready-made error response.
+    return payload if isinstance(payload, str) else json_response(payload)
 
 
 async def _list_senders(deps: ToolDepsProto, params: ListSendersInput) -> str:
@@ -165,13 +175,9 @@ async def _search_structured(deps: ToolDepsProto, params: EmailSearchStructuredI
         r = deps.get_retriever()
         effective_top_k = min(params.top_k, settings.mcp_max_search_results)
         search_kwargs = _build_search_kwargs(params)
-        search_kwargs["top_k"] = effective_top_k
-        results = r.search_filtered(**search_kwargs)
-        scan_meta = None
-        if params.scan_id:
-            from mailarium.retrieval.scan_session import filter_seen
-
-            results, scan_meta = filter_seen(params.scan_id, results)
+        results, scan_meta = search_unseen(
+            params.scan_id, effective_top_k, lambda limit: r.search_filtered(**{**search_kwargs, "top_k": limit})
+        )
         payload = serialize_results(r.settings, params.query, results)
         diagnostics = _retrieval_diagnostics(getattr(r, "last_search_debug", getattr(r, "_last_search_debug", None)))
         if diagnostics:
@@ -187,7 +193,7 @@ async def _search_structured(deps: ToolDepsProto, params: EmailSearchStructuredI
                 "effective": effective_top_k,
                 "profile": settings.mcp_model_profile,
             }
-        return json_response(payload)
+        return scan_response(params.scan_id, payload, results)
 
     return await deps.offload(_run)
 
@@ -228,8 +234,11 @@ async def _ingest(deps: ToolDepsProto, params: EmailIngestInput) -> str:
             )
         except FileNotFoundError:
             return json_error(f"OLM file not found: {params.olm_path}")
-        except Exception as exc:
+        except (ValueError, zipfile.BadZipFile, sqlite3.OperationalError) as exc:  # a path, setting, file or lock problem
             return json_error(f"Ingestion failed: {type(exc).__name__}: {exc}")
+        except Exception as exc:  # the text may quote hostile mail, so it goes to the log only
+            logger.warning("Ingestion failed", exc_info=True)
+            return json_error(f"Ingestion failed: {type(exc).__name__}. The server log has the details.")
 
         payload: dict[str, Any] = dict(stats)
 
@@ -242,11 +251,10 @@ async def _ingest(deps: ToolDepsProto, params: EmailIngestInput) -> str:
             active_vector_index_path, active_sqlite_path = deps.resolved_runtime_paths()
             target_vector_index_path = params.vector_index_path or active_vector_index_path
             target_sqlite_path = params.sqlite_path or active_sqlite_path
-            target_is_active_archive = normalize_local_path(
-                target_vector_index_path, field_name="vector_index_path"
-            ) == normalize_local_path(active_vector_index_path, field_name="vector_index_path") and normalize_local_path(
-                target_sqlite_path, field_name="sqlite_path"
-            ) == normalize_local_path(active_sqlite_path, field_name="sqlite_path")
+            # SQLite is the source of truth: writing it changes the active archive wherever the vectors go.
+            target_is_active_archive = normalize_local_path(target_sqlite_path, field_name="sqlite_path") == normalize_local_path(
+                active_sqlite_path, field_name="sqlite_path"
+            )
             if target_is_active_archive:
                 invalidate_mcp_singletons(deps)
                 payload["ingest_archive_status"] = "active_archive_updated"
@@ -266,7 +274,7 @@ async def _ingest(deps: ToolDepsProto, params: EmailIngestInput) -> str:
 
         return json_response(payload)
 
-    return await deps.offload(_run)
+    return await run_exclusive_job(deps, _run)
 
 
 def invalidate_mcp_singletons(deps: ToolDepsProto) -> None:
@@ -320,10 +328,9 @@ def _run_triage(deps: ToolDepsProto, params: EmailTriageInput) -> str:
     settings = get_settings()
     retriever = deps.get_retriever()
     effective_top_k = min(params.top_k, settings.mcp_max_triage_results)
-    results = retriever.search_filtered(**_triage_search_kwargs(params, effective_top_k))
-    scan_meta = _apply_triage_scan(params.scan_id, results)
-    if scan_meta is not None:
-        results, scan_meta = scan_meta
+    results, scan_meta = search_unseen(
+        params.scan_id, effective_top_k, lambda limit: retriever.search_filtered(**_triage_search_kwargs(params, limit))
+    )
     triage = format_triage_results(results, preview_chars=params.preview_chars)
     payload: dict[str, Any] = {
         "query": params.query,
@@ -332,16 +339,7 @@ def _run_triage(deps: ToolDepsProto, params: EmailTriageInput) -> str:
         "results": triage,
     }
     _add_triage_metadata(payload, retriever, scan_meta, params.top_k, effective_top_k, settings.mcp_model_profile)
-    return json_response(payload)
-
-
-def _apply_triage_scan(scan_id: str | None, results: list[Any]) -> tuple[list[Any], Any] | None:
-    """Apply triage scan while retaining source diagnostics."""
-    if not scan_id:
-        return None
-    from mailarium.retrieval.scan_session import filter_seen
-
-    return filter_seen(scan_id, results)
+    return scan_response(params.scan_id, payload)
 
 
 def _add_triage_metadata(
@@ -381,19 +379,18 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
         """
         return await _stats(deps)
 
-    @mcp_instance.tool(name="email_answer_context", annotations=ann("Question-to-Evidence Context"))
+    @mcp_instance.tool(name="email_answer_context", annotations=deps.scan_annotations("Question-to-Evidence Context"))
     async def email_answer_context(params: EmailAnswerContextInput) -> str:
         """Build an answer-oriented evidence bundle for a natural-language question."""
         return await _answer_context(deps, params)
 
-    @mcp_instance.tool(name="email_search_structured", annotations=ann("Search Emails (Structured JSON)"))
+    @mcp_instance.tool(name="email_search_structured", annotations=deps.scan_annotations("Search Emails (Structured JSON)"))
     async def email_search_structured(params: EmailSearchStructuredInput) -> str:
         """Combine semantic retrieval with metadata filters in one search request.
 
         Supports filters: sender, date range, folder, to, cc, bcc, attachments,
         priority, topic, cluster. Returns structured JSON. Also supports reranking,
-        hybrid BM25 search, and query expansion. For simple unfiltered queries,
-        email_search is faster.
+        hybrid BM25 search, and query expansion.
         """
         return await _search_structured(deps, params)
 
@@ -416,7 +413,7 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
         return await _ingest(deps, params)
 
     # email_search_thread removed - subsumed by email_thread_lookup in threads.py
-    @mcp_instance.tool(name="email_triage", annotations=ann("Fast Triage Scan"))
+    @mcp_instance.tool(name="email_triage", annotations=deps.scan_annotations("Fast Triage Scan"))
     async def email_triage(params: EmailTriageInput) -> str:
         """Fast triage scan: ultra-compact results, high recall, up to 100 emails.
 

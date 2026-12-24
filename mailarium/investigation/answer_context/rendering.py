@@ -12,19 +12,13 @@ from .quality import (
     _ordered_evidence,
     _reference_token,
 )
-from .text import _snippet
 
 
 def _evidence_description(item: dict[str, Any]) -> str:
     """Return a short human-readable description of one evidence item."""
     subject = str(item.get("subject") or "").strip()
     date = str(item.get("date") or "").strip()
-    source_type = str(item.get("source_type") or "").strip()
     attachment = item.get("attachment")
-    if source_type == "chat_log":
-        return _dated_description(f'the chat record "{subject or item.get("source_id") or "chat record"}"', date)
-    if source_type in {"formal_document", "note_record", "time_record", "participation_record", "meeting_note"}:
-        return _dated_description(f'the {source_type.replace("_", " ")} "{subject or item.get("source_id") or "record"}"', date)
     if isinstance(attachment, dict):
         filename = str(attachment.get("filename") or "attachment").strip()
         base = f'the attachment "{filename}"'
@@ -32,6 +26,8 @@ def _evidence_description(item: dict[str, Any]) -> str:
             base += f' in "{subject}"'
     else:
         base = f'the message "{subject}"' if subject else "the strongest matching message"
+    if item.get("quoted"):
+        base = f"text quoted in {base}"
     return _dated_description(base, date)
 
 
@@ -41,11 +37,13 @@ def _dated_description(base: str, date: str) -> str:
 
 
 def _exact_excerpt(item: dict[str, Any]) -> str:
-    """Collapse whitespace, cap excerpts at 240 characters, and quote the verified wording."""
-    snippet = _snippet(str(item.get("snippet") or ""), max_chars=240)
-    if not snippet:
+    """Collapse whitespace and quote up to 240 characters of verified wording, noting a cut outside the quotes."""
+    collapsed = " ".join(str(item.get("snippet") or "").split())
+    if not collapsed:
         return ""
-    return f'"{snippet}"'
+    shown = collapsed[:240].rstrip()
+    cut = len(shown) < len(collapsed) or bool(item.get("snippet_truncated"))
+    return f'"{shown}"' + (" (excerpt)" if cut else "")
 
 
 def _render_final_answer(
@@ -58,7 +56,7 @@ def _render_final_answer(
     """Render answer text, decision, and citations from the selected evidence bundle."""
     ordered = _ordered_evidence(candidates, attachment_candidates)
     decision = str(answer_policy.get("decision") or final_answer_contract.get("decision") or "insufficient_evidence")
-    citation_references = _contract_citation_references(final_answer_contract)
+    citation_references = _citation_reference_payloads(final_answer_contract.get("required_citation_references"))
     citation_text = " ".join(_citation_token(reference) for reference in citation_references)
     exact_wording_requested = bool(
         final_answer_contract.get("exact_wording_requested") or answer_policy.get("exact_wording_requested")
@@ -67,16 +65,6 @@ def _render_final_answer(
         decision, ordered, answer_policy, final_answer_contract, citation_text, exact_wording_requested, citation_references
     )
     return _rendered_answer_payload(decision, text, citation_references, answer_policy, final_answer_contract)
-
-
-def _contract_citation_references(final_answer_contract: dict[str, Any]) -> list[dict[str, str]]:
-    """Prefer structured contract references and reconstruct them from legacy UID/handle lists."""
-    references = _citation_reference_payloads(final_answer_contract.get("required_citation_references"))
-    if references:
-        return references
-    uids = [str(uid) for uid in final_answer_contract.get("required_citation_uids", []) if uid]
-    handles = [str(handle) for handle in final_answer_contract.get("required_citation_handles", []) if handle]
-    return [{"uid": uid, "evidence_handle": handles[index] if index < len(handles) else ""} for index, uid in enumerate(uids)]
 
 
 def _final_answer_text(
@@ -131,11 +119,11 @@ def _supported_answer_text(
     ).strip()
     excerpt = _exact_excerpt(item)
     verified = str(item.get("verification_status") or "") in _EXACT_VERIFICATION_STATUSES
-    sentence = (
-        f"{prefix} the exact wording is {excerpt}."
-        if exact_requested and excerpt and verified
-        else f"{prefix} {_evidence_description(item)}."
-    )
+    if exact_requested and excerpt and verified:
+        subject_of_wording = f" of {_evidence_description(item)}" if item.get("quoted") else ""
+        sentence = f"{prefix} the exact wording{subject_of_wording} is {excerpt}."
+    else:
+        sentence = f"{prefix} {_evidence_description(item)}."
     return f"{sentence} {citation_text}".strip()
 
 

@@ -18,6 +18,11 @@ from collections.abc import Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.release.privacy.privacy_scan_rules import LOCAL_FILE_PATTERNS, path_matches  # noqa: E402
+
 TEMPLATE_ROOT = ROOT / "mailarium" / "investigation" / "templates"
 PRIVATE_PATH_PREFIXES = (
     ".agents/",
@@ -100,6 +105,8 @@ def _is_private_or_workspace_path(member: str) -> bool:
         if candidate.startswith(PRIVATE_PATH_PREFIXES) or Path(candidate).name.startswith("AUDIT_REPORT_"):
             return True
         if "/.env" in f"/{candidate}" or "/docs/agent/" in f"/{candidate}":
+            return True
+        if path_matches(candidate, LOCAL_FILE_PATTERNS):
             return True
     return False
 

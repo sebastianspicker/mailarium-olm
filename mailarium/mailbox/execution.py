@@ -2,20 +2,67 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 from urllib import error
 
-from mailarium.model.mailbox_models import MailboxMessageRecord, ProposalState
+from mailarium.model.mailbox_models import MailboxMessageRecord, OutcomeNotRecordedError, ProposalState
 
 from .accounts import MailboxAccounts, account_config_fingerprint, gateway_session
+from .ews.errors import (
+    EWSAuthenticationError,
+    EWSConfigurationError,
+    EWSDraftCorrelatedError,
+    EWSFaultError,
+    EWSResponseTooLargeError,
+    EWSValidationError,
+)
 from .sync import tombstone_remote
 
 if TYPE_CHECKING:
     from mailarium.archive import MailboxRepository
 
 _CONFLICT_CODES = frozenset({"ErrorChangeKeyRequired", "ErrorInvalidChangeKey", "ErrorIrresolvableConflict", "ErrorItemNotFound"})
-_RETRYABLE_CODES = frozenset({"ErrorServerBusy", "ErrorTimeoutExpired", "ErrorMailboxStoreUnavailable"})
+_RETRYABLE_CODES = frozenset({"ErrorServerBusy"})
+# Exchange checked the request and refused it. With any other code it may have completed the write before it gave up,
+# so the outcome is unknown and must never be repeated blindly or reported as failed.
+_REFUSED_CODES = frozenset(
+    {
+        "ErrorAccessDenied",
+        "ErrorCannotDeleteObject",
+        "ErrorFolderNotFound",
+        "ErrorImpersonateUserDenied",
+        "ErrorImpersonationDenied",
+        "ErrorInvalidExtendedProperty",
+        "ErrorInvalidExtendedPropertyValue",
+        "ErrorInvalidId",
+        "ErrorInvalidIdEmpty",
+        "ErrorInvalidIdMalformed",
+        "ErrorInvalidOperation",
+        "ErrorInvalidPropertyForOperation",
+        "ErrorInvalidPropertyRequest",
+        "ErrorInvalidPropertySet",
+        "ErrorInvalidRecipients",
+        "ErrorInvalidRequest",
+        "ErrorInvalidSendItemSaveSettings",
+        "ErrorInvalidServerVersion",
+        "ErrorMessageDispositionRequired",
+        "ErrorMessageSizeExceeded",
+        "ErrorMissingRecipients",
+        "ErrorNonExistentMailbox",
+        "ErrorObjectTypeChanged",
+        "ErrorQuotaExceeded",
+        "ErrorSchemaValidation",
+        "ErrorSendAsDenied",
+        "ErrorSubmissionQuotaExceeded",
+        "ErrorToFolderNotFound",
+        "ErrorUnsupportedPropertyDefinition",
+    }
+)
+_SOURCE_METADATA_FIELDS = ("is_read", "importance", "subject")
+_DRAFT_FIELDS = ("subject", "body_text", "recipients")
 
 
 class ProposalExecutor:
@@ -29,8 +76,8 @@ class ProposalExecutor:
         """Claim and execute one previously approved immutable proposal."""
         proposal = self.store.proposals.get_proposal(proposal_id)
         if proposal.state not in {ProposalState.APPROVED, ProposalState.RETRYABLE}:
-            self.store.proposals.claim_execution(proposal_id)
-            current = self.store.proposals.get_proposal(proposal_id)
+            # Not claim_execution: an approval given just now would be claimed here and never run.
+            current = self.store.proposals.expire_stale_claim(proposal_id)
             return {
                 "proposal_id": proposal_id,
                 "state": current.state.value,
@@ -58,6 +105,7 @@ class ProposalExecutor:
             if claim is None:
                 current = self.store.proposals.get_proposal(proposal_id)
                 return {"proposal_id": proposal_id, "state": current.state.value, "executed": False}
+            source = None
             try:
                 source = self._current_source(claim.proposal)
                 if source is None and claim.proposal.operation != "create_draft":
@@ -75,20 +123,20 @@ class ProposalExecutor:
                     )
                     return _outcome_dict(outcome)
                 result = _execute_gateway_operation(gateway, claim.proposal)
-                self._record_successful_mutation(claim.proposal, source, result)
-                outcome = self.store.proposals.complete_execution(
-                    claim,
-                    ProposalState.SUCCEEDED,
-                    detail={"operation": result.operation, "item_count": len(result.items)},
+                done = {"operation": result.operation, "item_count": len(result.items)}
+                self.store.record_patiently(lambda: self._record_successful_mutation(claim.proposal, source, result))
+                outcome = self.store.record_patiently(
+                    lambda: self.store.proposals.complete_execution(claim, ProposalState.SUCCEEDED, detail=done)
                 )
+            except OutcomeNotRecordedError:
+                raise
             except Exception as exc:
-                state, detail = _classify_execution_error(exc, operation=claim.proposal.operation)
-                outcome = self.store.proposals.complete_execution(claim, state, detail=detail)
+                outcome = self._record_failure(claim, source, exc)
             return _outcome_dict(outcome)
 
     def reconcile(self, proposal_id: str) -> dict[str, Any]:
         """Reconcile an uncertain create/send through the durable correlation property."""
-        proposal = self.store.proposals.get_proposal(proposal_id)
+        proposal = self.store.proposals.expire_stale_claim(proposal_id)
         if proposal.state != ProposalState.UNCERTAIN:
             return {"proposal_id": proposal_id, "state": proposal.state.value, "reconciled": False}
         if proposal.operation not in {"create_draft", "send_item"}:
@@ -123,6 +171,28 @@ class ProposalExecutor:
         if source is None:
             return
         self._record_existing_mutation(proposal, source, result)
+
+    def _record_failure(self, claim: Any, source: Any | None, exc: Exception) -> Any:
+        state, detail = _classify_execution_error(exc, operation=claim.proposal.operation)
+        if source is not None and isinstance(exc, EWSDraftCorrelatedError) and exc.change_key:
+            if state == ProposalState.UNCERTAIN:
+                detail["draft_change_key"] = exc.change_key  # needed only if the operator finds the draft unsent
+            else:
+                self.store.record_patiently(lambda: self._record_correlated_draft_key(claim.proposal, source, exc))
+        return self.store.record_patiently(lambda: self.store.proposals.complete_execution(claim, state, detail=detail))
+
+    def _record_correlated_draft_key(self, proposal: Any, source: Any, exc: Exception) -> None:
+        """Keep an unsent draft usable: tagging it for its proposal gave it a new change key."""
+        if not isinstance(exc, EWSDraftCorrelatedError) or not exc.change_key:
+            return
+        self.store.sources.record_remote_identity_change(
+            account_id=proposal.account_id,
+            source="ews",
+            old_remote_item_id=str(source["remote_item_id"]),
+            new_remote_item_id=str(source["remote_item_id"]),
+            new_change_key=exc.change_key,
+            destination_folder_id=str(source["folder_id"]),
+        )
 
     def _record_draft_source(self, proposal: Any, item: Any) -> None:
         self.store.accounts.set_folders(
@@ -176,6 +246,7 @@ class ProposalExecutor:
             new_change_key=returned.change_key or str(source["change_key"]),
             destination_folder_id=destination,
             copy=proposal.operation == "copy_item",
+            metadata_updates=_changed_metadata(source, proposal.parameters),
         )
 
     def _unresolved_reconciliation(
@@ -215,6 +286,16 @@ class ProposalExecutor:
                 str(source["remote_item_id"]),
                 str(source["change_key"] or ""),
             )
+
+
+def _changed_metadata(source: Any, parameters: Mapping[str, Any]) -> dict[str, Any]:
+    """Return what an update changed; draft content stays visible for approval until the next synchronization."""
+    updates = {key: parameters[key] for key in _SOURCE_METADATA_FIELDS if key in parameters}
+    changed = {key: parameters[key] for key in _DRAFT_FIELDS if key in parameters}
+    if changed:
+        earlier = json.loads(str(source["metadata_json"] or "{}")).get("changed_content") or {}
+        updates["changed_content"] = {**earlier, **changed}
+    return updates
 
 
 def _correlated_items(gateway: Any, folders: tuple[str, ...], proposal_id: str) -> tuple[Any, ...]:
@@ -277,15 +358,6 @@ def _execute_gateway_operation(gateway: Any, proposal: Any) -> Any:
 
 
 def _classify_execution_error(exc: Exception, *, operation: str) -> tuple[ProposalState, dict[str, Any]]:
-    try:
-        from mailarium.mailbox.ews.errors import (
-            EWSAuthenticationError,
-            EWSConfigurationError,
-            EWSFaultError,
-            EWSValidationError,
-        )
-    except ImportError:
-        return ProposalState.FAILED, {"reason": "ews_extra_unavailable"}
     correlated_outcome = _correlated_send_outcome(exc, operation=operation)
     if correlated_outcome is not None:
         return correlated_outcome
@@ -295,23 +367,22 @@ def _classify_execution_error(exc: Exception, *, operation: str) -> tuple[Propos
         if exc.code in _RETRYABLE_CODES:
             return ProposalState.RETRYABLE, {"reason": "ews_transient", "code": exc.code}
         http_status = getattr(exc, "http_status", None)
-        if (
-            exc.code in {"MalformedResponse", "SOAPFault"}
-            or http_status == 429
-            or (isinstance(http_status, int) and http_status >= 500)
-        ):
+        server_failed = http_status == 429 or (isinstance(http_status, int) and http_status >= 500)
+        if exc.code not in _REFUSED_CODES or server_failed:
             detail: dict[str, Any] = {
                 "reason": "transport_outcome_unknown",
                 "operation": operation,
                 "code": exc.code,
             }
+            if exc.fault_code:
+                detail["fault_code"] = exc.fault_code
             if http_status is not None:
                 detail["http_status"] = http_status
             return ProposalState.UNCERTAIN, detail
         return ProposalState.FAILED, {"reason": "ews_fault", "code": exc.code}
     if isinstance(exc, (EWSAuthenticationError, EWSConfigurationError)):
         return ProposalState.RETRYABLE, {"reason": type(exc).__name__}
-    if isinstance(exc, EWSValidationError):
+    if isinstance(exc, EWSValidationError) and not isinstance(exc, EWSResponseTooLargeError):
         return ProposalState.FAILED, {"reason": type(exc).__name__}
     return _transport_outcome(exc, operation=operation)
 
@@ -328,8 +399,6 @@ def _transport_outcome(exc: Exception, *, operation: str) -> tuple[ProposalState
 
 def _correlated_send_outcome(exc: Exception, *, operation: str) -> tuple[ProposalState, dict[str, Any]] | None:
     """Classify a SendItem failure after draft correlation; a retry cannot succeed, so it is a conflict."""
-    from mailarium.mailbox.ews.errors import EWSDraftCorrelatedError
-
     if not isinstance(exc, EWSDraftCorrelatedError) or not isinstance(exc.__cause__, Exception):
         return None
     # The correlation update changed the draft's key, which the immutable proposal cannot follow.

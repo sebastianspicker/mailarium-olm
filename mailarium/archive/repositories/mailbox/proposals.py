@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -18,9 +19,13 @@ from mailarium.model.mailbox_models import (
     ProposalState,
 )
 
+from ...locking import archive_repository
 from .rows import _now, _proposal_payload, _redacted, _stamp
 from .session import MailboxSessionRepository
 
+_PROPOSAL_LIFETIME = timedelta(hours=24)
+_APPROVAL_LIFETIME = timedelta(minutes=15)
+_EXECUTION_LEASE = timedelta(minutes=10)
 _OUTCOME_STATES = {
     ProposalState.SUCCEEDED,
     ProposalState.RETRYABLE,
@@ -30,6 +35,7 @@ _OUTCOME_STATES = {
 }
 
 
+@archive_repository
 class MailboxProposalRepository(MailboxSessionRepository):
     """Immutable action proposals, their lifecycle events, and execution attempts."""
 
@@ -61,7 +67,7 @@ class MailboxProposalRepository(MailboxSessionRepository):
                 (digest,),
             ).fetchone()
             if existing is not None:
-                current = self._proposal(existing)
+                current = self._shown(self._proposal(existing), created)
                 if current.state in {
                     ProposalState.EXPIRED,
                     ProposalState.FAILED,
@@ -98,7 +104,7 @@ class MailboxProposalRepository(MailboxSessionRepository):
     def _reopen_proposal(
         self, cur: sqlite3.Cursor, proposal: MailboxActionProposal, proposer_kind: ActorKind, created: datetime
     ) -> None:
-        expires = created + timedelta(hours=24)
+        expires = created + _PROPOSAL_LIFETIME
         cur.execute(
             "UPDATE mailbox_action_proposals SET state=?,proposer_kind=?,created_at=?,expires_at=?,"
             "approved_at=NULL,execution_deadline=NULL WHERE proposal_id=?",
@@ -145,7 +151,7 @@ class MailboxProposalRepository(MailboxSessionRepository):
                 ProposalState.PENDING,
                 proposer_kind,
                 _stamp(created),
-                _stamp(created + timedelta(hours=24)),
+                _stamp(created + _PROPOSAL_LIFETIME),
                 None,
                 None,
             ),
@@ -183,7 +189,7 @@ class MailboxProposalRepository(MailboxSessionRepository):
                 {},
                 when,
                 approved_at=_stamp(when),
-                deadline=_stamp(when + timedelta(minutes=15)),
+                deadline=_stamp(when + _APPROVAL_LIFETIME),
             )
 
     approve_proposal = approve
@@ -195,10 +201,10 @@ class MailboxProposalRepository(MailboxSessionRepository):
         actor_kind: ActorKind,
         detail: Mapping[str, Any] | None = None,
     ) -> MailboxActionProposal:
-        """Reject a pending or approved proposal and record the acting trusted actor."""
+        """Reject any proposal that could still run and record the acting trusted actor."""
         with self._write() as cur:
             proposal = self.get_proposal(proposal_id, cur=cur)
-            if proposal.state not in {ProposalState.PENDING, ProposalState.APPROVED}:
+            if proposal.state not in {ProposalState.PENDING, ProposalState.APPROVED, ProposalState.RETRYABLE}:
                 raise RuntimeError("proposal cannot be rejected")
             return self._transition(
                 cur,
@@ -234,14 +240,54 @@ class MailboxProposalRepository(MailboxSessionRepository):
         *,
         state: ProposalState | None = None,
     ) -> list[MailboxActionProposal]:
-        """List mailbox proposals, optionally restricted to one lifecycle state."""
-        query = "SELECT * FROM mailbox_action_proposals"
-        args: tuple[Any, ...] = ()
-        if state is not None:
-            query += " WHERE state=?"
-            args = (state,)
-        rows = self.conn.execute(query + " ORDER BY created_at,proposal_id", args)
-        return [self._proposal(row) for row in rows]
+        """List mailbox proposals, showing overdue ones as expired, optionally restricted to one state."""
+        when = _now()
+        rows = self.conn.execute("SELECT * FROM mailbox_action_proposals ORDER BY created_at,proposal_id")
+        proposals = [self._shown(self._proposal(row), when) for row in rows]
+        return [proposal for proposal in proposals if state is None or proposal.state == state]
+
+    @staticmethod
+    def _shown(proposal: MailboxActionProposal, when: datetime) -> MailboxActionProposal:
+        """Return the proposal with the state its deadlines imply; the stored row changes on the next action."""
+        due = proposal.expires_at if proposal.state == ProposalState.PENDING else proposal.execution_deadline
+        waiting = proposal.state in {ProposalState.PENDING, ProposalState.APPROVED, ProposalState.RETRYABLE}
+        if waiting and due is not None and when >= datetime.fromisoformat(due):
+            return replace(proposal, state=ProposalState.EXPIRED)
+        return proposal
+
+    def shown_proposal(self, proposal_id: str) -> MailboxActionProposal:
+        """Return one proposal with the state its deadlines imply, like the list does."""
+        return self._shown(self.get_proposal(proposal_id), _now())
+
+    def last_attempt_detail(self, proposal_id: str) -> dict[str, Any]:
+        """Return the recorded detail of the newest execution attempt."""
+        row = self.conn.execute(
+            "SELECT detail_json FROM mailbox_action_attempts WHERE proposal_id=? ORDER BY id DESC LIMIT 1", (proposal_id,)
+        ).fetchone()
+        return dict(json.loads(str(row["detail_json"] or "{}"))) if row is not None else {}
+
+    def expire_stale_claim(self, proposal_id: str, *, now: datetime | None = None) -> MailboxActionProposal:
+        """Mark an execution whose lease ran out as uncertain, so that it can be reconciled or resolved."""
+        with self._write() as cur:
+            proposal = self.get_proposal(proposal_id, cur=cur)
+            self._expire_stale_claim(cur, proposal, ActorKind.SYSTEM, now or _now())
+            return self.get_proposal(proposal_id, cur=cur)
+
+    def _expire_stale_claim(
+        self, cur: sqlite3.Cursor, proposal: MailboxActionProposal, actor_kind: ActorKind, when: datetime
+    ) -> bool:
+        deadline = proposal.execution_deadline
+        if proposal.state != ProposalState.EXECUTING or deadline is None or when < datetime.fromisoformat(deadline):
+            return False
+        detail = {"reason": "execution_claim_expired"}
+        self._transition(cur, proposal, ProposalState.UNCERTAIN, actor_kind, detail, when)
+        cur.execute(
+            "UPDATE mailbox_action_attempts SET state=?,completed_at=?,"
+            "detail_json=? WHERE id=(SELECT id FROM mailbox_action_attempts "
+            "WHERE proposal_id=? AND state=? ORDER BY id DESC LIMIT 1)",
+            (ProposalState.UNCERTAIN, _stamp(when), _redacted(detail), proposal.proposal_id, ProposalState.EXECUTING),
+        )
+        return True
 
     def claim_execution(
         self,
@@ -260,27 +306,7 @@ class MailboxProposalRepository(MailboxSessionRepository):
             deadline_expired = proposal.execution_deadline is not None and when >= datetime.fromisoformat(
                 proposal.execution_deadline
             )
-            if proposal.state == ProposalState.EXECUTING and deadline_expired:
-                self._transition(
-                    cur,
-                    proposal,
-                    ProposalState.UNCERTAIN,
-                    actor_kind,
-                    {"reason": "execution_claim_expired"},
-                    when,
-                )
-                cur.execute(
-                    "UPDATE mailbox_action_attempts SET state=?,completed_at=?,"
-                    "detail_json=? WHERE id=(SELECT id FROM mailbox_action_attempts "
-                    "WHERE proposal_id=? AND state=? ORDER BY id DESC LIMIT 1)",
-                    (
-                        ProposalState.UNCERTAIN,
-                        _stamp(when),
-                        _redacted({"reason": "execution_claim_expired"}),
-                        proposal_id,
-                        ProposalState.EXECUTING,
-                    ),
-                )
+            if self._expire_stale_claim(cur, proposal, actor_kind, when):
                 return None
             executable_states = {ProposalState.APPROVED, ProposalState.RETRYABLE}
             if proposal.state not in executable_states or deadline_expired:
@@ -294,10 +320,15 @@ class MailboxProposalRepository(MailboxSessionRepository):
                         when,
                     )
                 return None
+            if proposal.execution_deadline is None:
+                raise RuntimeError("executable mailbox action has no execution deadline")
+            # The approval deadline was checked above; the running request gets its own full lease.
+            execution_deadline = max(proposal.execution_deadline, _stamp(when + _EXECUTION_LEASE))
             cur.execute(
-                "UPDATE mailbox_action_proposals SET state=? WHERE proposal_id=? AND state IN (?,?)",
+                "UPDATE mailbox_action_proposals SET state=?,execution_deadline=? WHERE proposal_id=? AND state IN (?,?)",
                 (
                     ProposalState.EXECUTING,
+                    execution_deadline,
                     proposal_id,
                     ProposalState.APPROVED,
                     ProposalState.RETRYABLE,
@@ -312,9 +343,6 @@ class MailboxProposalRepository(MailboxSessionRepository):
             if cur.lastrowid is None:
                 raise RuntimeError("mailbox action attempt insert did not return an ID")
             attempt_id = int(cur.lastrowid)
-            execution_deadline = proposal.execution_deadline
-            if execution_deadline is None:
-                raise RuntimeError("executable mailbox action has no execution deadline")
             self._event(cur, proposal_id, "claimed", actor_kind, {"attempt_id": attempt_id}, when)
             return MailboxActionClaim(
                 self.get_proposal(proposal_id, cur=cur),
@@ -335,10 +363,19 @@ class MailboxProposalRepository(MailboxSessionRepository):
             raise ValueError("invalid execution outcome")
         with self._write() as cur:
             proposal = self.get_proposal(claim.proposal.proposal_id, cur=cur)
-            if proposal.state != ProposalState.EXECUTING:
+            newest = cur.execute(
+                "SELECT MAX(id) AS id FROM mailbox_action_attempts WHERE proposal_id=?", (proposal.proposal_id,)
+            ).fetchone()
+            if proposal.state != ProposalState.EXECUTING or newest["id"] != claim.attempt_id:
                 raise RuntimeError("proposal is not executing")
             payload = detail or {}
-            self._transition(cur, proposal, outcome, actor_kind, payload)
+            # A retry stays inside the window the human approved, whatever the lease of this attempt was.
+            retry_until = (
+                _stamp(datetime.fromisoformat(proposal.approved_at) + _APPROVAL_LIFETIME)
+                if outcome == ProposalState.RETRYABLE and proposal.approved_at
+                else None
+            )
+            self._transition(cur, proposal, outcome, actor_kind, payload, deadline=retry_until)
             cur.execute(
                 "UPDATE mailbox_action_attempts SET state=?,completed_at=?,detail_json=? WHERE id=? AND proposal_id=?",
                 (

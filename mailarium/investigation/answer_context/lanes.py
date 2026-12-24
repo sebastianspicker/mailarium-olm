@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from mailarium.model.data_shapes import as_dict
+from mailarium.retrieval.result_filters import _normalize_filter, apply_metadata_filters
+from mailarium.retrieval.visibility import ResultVisibility
 
 from .contracts import AnswerContextRequest
 from .text import _text
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
+
+
+logger = logging.getLogger(__name__)
 
 
 def _segment_result(row: dict[str, Any], lane_id: str, lane_query: str) -> Any:
@@ -30,6 +37,7 @@ def _segment_result(row: dict[str, Any], lane_id: str, lane_query: str) -> Any:
             "date": _text(row.get("date")),
             "conversation_id": _text(row.get("conversation_id")),
             "folder": _text(row.get("folder")),
+            "email_type": _text(row.get("email_type")),
             "has_attachments": bool(row.get("has_attachments") or row.get("attachment_count")),
             "detected_language": _text(row.get("detected_language")),
             "detected_language_confidence": _text(row.get("detected_language_confidence")),
@@ -47,15 +55,32 @@ def _segment_result(row: dict[str, Any], lane_id: str, lane_query: str) -> Any:
     )
 
 
-def _segment_rows(retriever: Any, lane_query: str, limit: int) -> list[dict[str, Any]]:
-    """Search message segments when the database supports it and fail closed on adapter errors."""
+def _segment_keep(db: ArchiveDatabase, search_kwargs: dict[str, Any]) -> Callable[[list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Apply mailbox visibility and the request's search filters to matched segment rows."""
+    visibility = ResultVisibility(db)
+    names = ("sender", "subject", "folder", "email_type", "date_from", "date_to")
+    filters: dict[str, Any] = {name: _normalize_filter(search_kwargs.get(name)) for name in names}
+    filters["email_type"] = (filters["email_type"] or "").lower() or None
+    filters["has_attachments"] = search_kwargs.get("has_attachments")
+
+    def _keep(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        results = [_segment_result(row, "", "") for row in rows]
+        kept = {result.chunk_id for result in apply_metadata_filters(visibility.visible(results), **filters)}
+        return [row for row, result in zip(rows, results, strict=True) if result.chunk_id in kept]
+
+    return _keep
+
+
+def _segment_rows(retriever: Any, lane_query: str, limit: int, search_kwargs: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Search message segments when the database supports it; return ``None`` when the search fails."""
     db: ArchiveDatabase | None = getattr(retriever, "email_db", None)
     if db is None:
         return []
     try:
-        return db.queries.search_message_segments(lane_query, limit=limit)
+        return db.queries.search_message_segments(lane_query, limit=limit, keep=_segment_keep(db, search_kwargs))
     except Exception:
-        return []
+        logger.warning("Message segment search failed", exc_info=True)
+        return None
 
 
 def _segment_search_results(
@@ -64,63 +89,34 @@ def _segment_search_results(
     lane_query: str,
     lane_id: str,
     limit: int,
+    search_kwargs: dict[str, Any],
     scan_id: str | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Search for message segments matching a lane query."""
-    results = [_segment_result(row, lane_id, lane_query) for row in _segment_rows(retriever, lane_query, limit)]
-    scan_meta: dict[str, Any] | None = None
-    if scan_id and results:
-        from mailarium.retrieval.scan_session import filter_seen
+    from mailarium.retrieval.scan_session import search_unseen
 
-        results, scan_meta = filter_seen(scan_id, results)
+    rows: list[dict[str, Any]] | None = None
+
+    def search(row_limit: int) -> list[Any]:
+        nonlocal rows
+        rows = _segment_rows(retriever, lane_query, row_limit, search_kwargs)
+        return [_segment_result(row, lane_id, lane_query) for row in rows or []]
+
+    results, scan_meta = search_unseen(scan_id, limit, search)
     return results, {
+        "segment_search_error": rows is None,
         "segment_result_count": len(results),
         "segment_excluded_count": int((scan_meta or {}).get("excluded_count") or 0),
     }
 
 
-def _append_lane(lanes: list[str], lane: str) -> None:
-    """Append a whitespace-normalized, case-insensitively unique query lane capped at 500 characters."""
-    compact = " ".join(_text(lane).split()).strip()
-    if compact and all(existing.casefold() != compact.casefold() for existing in lanes):
-        lanes.append(compact[:500])
-
-
-def _expanded_query_lanes(retriever: Any, query: str, requested: bool, *, scope: str | None = None) -> list[str]:
-    """Request at most four scoped expansion lanes and discard empty or malformed results."""
-    if not requested:
-        return []
-    try:
-        expand = retriever.expand_query_lanes
-    except AttributeError:
-        return []
-    if not callable(expand):
-        return []
-    expanded = expand(query, max_lanes=4, scope=scope)
-    values = expanded if isinstance(expanded, list) else []
-    return [" ".join(_text(item).split()).strip() for item in values if _text(item).strip()]
-
-
-def _derive_query_lanes(*, retriever: Any, params: AnswerContextRequest, search_kwargs: dict[str, Any]) -> list[str]:
-    """Derive deterministic lanes from explicit or corpus-expanded queries."""
+def _derive_query_lanes(*, params: AnswerContextRequest, search_kwargs: dict[str, Any]) -> list[str]:
+    """Use the explicit query lanes, or the question as the only lane."""
     explicit = [" ".join(_text(item).split()).strip() for item in params.query_lanes if _text(item).strip()]
     if explicit:
         return explicit[:8]
     query = _text(search_kwargs.get("query")).strip()
-    if not query:
-        return []
-    expanded = _expanded_query_lanes(
-        retriever,
-        query,
-        bool(search_kwargs.get("expand_query")),
-        scope=_text(search_kwargs.get("scope")) or None,
-    )
-    if not expanded:
-        return [query]
-    lanes: list[str] = []
-    for lane in expanded:
-        _append_lane(lanes, lane)
-    return lanes[:8]
+    return [query] if query else []
 
 
 def _term_tokens(text: str) -> list[str]:

@@ -228,6 +228,12 @@
     padding: 1px 3px;
     font-weight: 600;
   }
+  .appendix-source {
+    padding: 8px 14px 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: #666;
+  }
   .appendix-body {
     padding: 14px;
     background: #fff;
@@ -270,13 +276,14 @@
 </div>
 
 {% if total_count > 0 %}
-<div class="verification-banner {{ 'banner-ok' if verified_count == total_count else 'banner-warn' }}">
+<div class="verification-banner {{ 'banner-ok' if verified_count == total_count and not outdated_count else 'banner-warn' }}">
   {% if verified_count == total_count %}
-    All {{ total_count }} quotes verified against source emails.
+    All {{ total_count }} quotes are marked as verified against the subject or body text of their source emails.
   {% else %}
-    {{ verified_count }} of {{ total_count }} quotes verified.
-    {{ total_count - verified_count }} quote{{ 's' if (total_count - verified_count) != 1 else '' }} could not be verified against source email text.
+    {{ verified_count }} of {{ total_count }} quotes are marked as verified against the subject or body text of their source emails.
+    {{ total_count - verified_count }} quote{{ 's are' if (total_count - verified_count) != 1 else ' is' }} not verified.
   {% endif %}
+  {% if outdated_count %}The current check gives a different result for {{ outdated_count }} of them; see the note at each item and run the evidence verification again.{% endif %}
 </div>
 {% endif %}
 
@@ -336,9 +343,9 @@
       <tr>
         <td class="col-id">{{ item.id }}</td>
         <td class="col-date">{{ (item.date or '')[:10] }}</td>
-        <td class="col-from">{{ item.sender_name or item.sender_email or '' }}</td>
-        <td>{{ item.recipients or '' }}</td>
-        <td>{{ item.subject or '' }}</td>
+        <td class="col-from">{{ (item.sender_name or item.sender_email) | visible }}</td>
+        <td>{{ item.recipients | visible }}</td>
+        <td>{{ item.subject | visible }}</td>
         <td class="col-cat">
           <span class="cat-badge cat-{{ item.category }}">{{ item.category | replace('_', ' ') }}</span>
         </td>
@@ -377,20 +384,20 @@
         <tr>
           <td class="label">From:</td>
           <td>
-            {{ entry.email.sender_name or '' }}
-            {% if entry.email.sender_email %}&lt;{{ entry.email.sender_email }}&gt;{% endif %}
+            {{ entry.email.sender_name | visible }}
+            {% if entry.email.sender_email %}&lt;{{ entry.email.sender_email | visible }}&gt;{% endif %}
           </td>
         </tr>
         {% if entry.email.to %}
         <tr>
           <td class="label">To:</td>
-          <td>{{ entry.email.to | join(', ') }}</td>
+          <td>{{ entry.email.to | join(', ') | visible }}</td>
         </tr>
         {% endif %}
         {% if entry.email.cc %}
         <tr>
           <td class="label">CC:</td>
-          <td>{{ entry.email.cc | join(', ') }}</td>
+          <td>{{ entry.email.cc | join(', ') | visible }}</td>
         </tr>
         {% endif %}
         <tr>
@@ -399,7 +406,7 @@
         </tr>
         <tr>
           <td class="label">Subject:</td>
-          <td><strong>{{ entry.email.subject or '(no subject)' }}</strong></td>
+          <td><strong>{{ entry.email.subject | visible or '(no subject)' }}</strong></td>
         </tr>
         <tr>
           <td class="label">UID:</td>
@@ -411,9 +418,13 @@
     <div class="appendix-evidence-note">
       <strong>Evidence quote:</strong> <span class="highlight-quote">{{ entry.key_quote }}</span>
       {% if entry.category %}<span class="cat-badge cat-{{ entry.category }}" style="margin-left: 8px;">{{ entry.category | replace('_', ' ') }}</span>{% endif %}
+      <br>{{ entry.match_note }}
     </div>
     {% endif %}
-    <div class="appendix-body">{{ (entry.email.body_text or '(no body text available)') | strip_html }}</div>
+    {% for source in entry.source_texts %}
+    <div class="appendix-source">{{ source.label | capitalize }}</div>
+    <div class="appendix-body">{{ source.text or '(no body text available)' }}</div>
+    {% endfor %}
   </div>
   {% endfor %}
 </div>

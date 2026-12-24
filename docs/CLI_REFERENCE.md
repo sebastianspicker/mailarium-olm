@@ -21,6 +21,7 @@ mailarium browse --page 1 --page-size 20 --folder Inbox
 mailarium analytics stats
 mailarium export report --output private/exports/report.html
 mailarium evidence list --category decision --min-relevance 3
+mailarium evidence list --limit 100 --offset 100
 mailarium topics build --n-topics 20
 ```
 
@@ -28,6 +29,25 @@ The root command accepts `--vector-index-path`, `--sqlite-path`, and
 `--log-level`. Search, output, and maintenance options are defined by each
 subcommand. Output paths must stay in configured allowlisted roots and do not
 overwrite existing files.
+
+`training fine-tune` and `mailbox accounts configure` need no ingested archive;
+`configure` creates the database only at the configured path, not at a missing
+`--sqlite-path`.
+
+`training fine-tune` exits 1 unless it completes, and `--reextract-entities`
+exits 1 when no entity extractor is available. `evidence verify` exits 0 once the
+check has run, also when quotes fail it; read the reported verdict and counts.
+
+A quote is verified only when it occurs literally in the subject or body text of
+its message. Whitespace, hyphenated line breaks, typographic quotation marks and
+dashes, and the Unicode form of umlauts may differ; case, punctuation, numbers
+with their signs and separators, and word boundaries may not. Similar wording is
+listed separately and does not count as verified. `evidence verify` also reports
+items whose stored content hash no longer matches. The custody log is an ordinary
+database table: it documents changes, but it does not protect against tampering.
+
+`search --format json` returns all requested results with their full text; the MCP
+response budgets do not apply.
 
 `mailarium export thread <ID>` accepts an Exchange conversation id, an inferred
 thread id, or the uid of any email in the thread. Archives without Exchange
@@ -45,7 +65,16 @@ mailarium admin reset-index --yes
 ```
 
 `--reset-index` and `mailarium admin reset-index --yes` affect derived vector
-state. Confirm the target paths before using them. SQLite remains canonical.
+state: both clear the dense and sparse vectors and mark every message as not yet
+vectorized, so the next `--reembed` or `--incremental` run rebuilds them. Confirm
+the target paths before using them. SQLite remains canonical.
+
+Maintenance operations (`--reset-index`, `--reembed`, the `--reingest-*` flags,
+`--reextract-entities` and `--reprocess-degraded-attachments`) run one at a time.
+They cannot be combined with `--dry-run`, `--max-emails`, `--incremental`,
+`--extract-attachments`, `--extract-entities` or `--embed-images`. They need an
+existing database and exit 2 without creating one; only a normal ingest creates
+it.
 
 ## EWS mailbox
 

@@ -44,6 +44,8 @@ class TopicModeler:
         from sklearn.decomposition import NMF
         from sklearn.feature_extraction.text import TfidfVectorizer
 
+        from .thread_summarizer import _tfidf_stop_words
+
         valid_texts = [t for t in texts if t and t.strip()]
         if len(valid_texts) < 2:
             logger.warning("Need at least 2 documents for topic modeling, got %d", len(valid_texts))
@@ -60,11 +62,16 @@ class TopicModeler:
         vectorizer = TfidfVectorizer(
             max_features=self.max_features,
             ngram_range=self.ngram_range,
-            stop_words="english",
+            stop_words=_tfidf_stop_words(),
             sublinear_tf=True,
         )
 
-        tfidf_matrix = vectorizer.fit_transform(valid_texts)
+        try:
+            tfidf_matrix = vectorizer.fit_transform(valid_texts)
+        except ValueError as exc:  # nothing but stop words
+            logger.warning("No terms to build topics from: %s", exc)
+            self._is_fitted = False
+            return
         feature_names = vectorizer.get_feature_names_out()
 
         nmf_model = NMF(
@@ -120,23 +127,34 @@ class TopicModeler:
         Returns:
             List of (topic_id, weight) tuples, sorted by weight descending.
         """
-        if not text or not text.strip():
-            return []
+        return self.predict_batch([text])[0]
 
-        if not _has_prediction_backend(self):
-            return []
+    def predict_batch(self, texts: list[str]) -> list[list[tuple[int, float]]]:
+        """Get the topic distribution of several documents with one vectorizer and model pass.
+
+        Args:
+            texts: Document texts.
+
+        Returns:
+            One list of (topic_id, weight) tuples per text, sorted by weight descending; empty for blank texts.
+        """
+        results: list[list[tuple[int, float]]] = [[] for _ in texts]
+        positions = [position for position, text in enumerate(texts) if text and text.strip()]
+        if not positions or not _has_prediction_backend(self):
+            return results
 
         vectorizer = self._vectorizer
         nmf_model = self._nmf_model
         if vectorizer is None or nmf_model is None:
-            return []
-        tfidf_vec = vectorizer.transform([text])
-        topic_weights = nmf_model.transform(tfidf_vec)[0]
+            return results
+        matrix = nmf_model.transform(vectorizer.transform([texts[position] for position in positions]))
 
-        results = [
-            (int(i), round(float(w), 4))
-            for i, w in enumerate(topic_weights)
-            if w > 0.01  # Filter near-zero weights
-        ]
-        results.sort(key=lambda x: x[1], reverse=True)
+        for position, topic_weights in zip(positions, matrix, strict=True):
+            weights = [
+                (int(i), round(float(w), 4))
+                for i, w in enumerate(topic_weights)
+                if w > 0.01  # Filter near-zero weights
+            ]
+            weights.sort(key=lambda x: x[1], reverse=True)
+            results[position] = weights
         return results

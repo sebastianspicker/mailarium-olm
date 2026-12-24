@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 from mailarium.platform.repo_paths import validate_new_output_path
 from mailarium.platform.sanitization import apply_privacy_guardrails
 
+from .formatting import write_new_file
+
 logger = logging.getLogger(__name__)
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -165,8 +167,7 @@ class ReportGenerator:
         """Create a validated parent directory and write the rendered HTML report."""
         try:
             output = validate_new_output_path(output_path)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(html, encoding="utf-8")
+            write_new_file(output, html.encode("utf-8"))
             logger.info("Report written to %s", output)
         except (OSError, ValueError) as exc:
             raise ReportGenerationError(f"Could not write archive report to {output_path}: {exc}") from exc

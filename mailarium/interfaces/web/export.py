@@ -8,11 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
+from mailarium.archive.repositories.custody import ExportNotLoggedError
 from mailarium.investigation.evidence_exporter import EvidenceExporter
 from mailarium.platform.repo_paths import validate_new_output_path
 
 from .capture import render_capture_source
-from .presentation import relevance_label
+from .presentation import relevance_label, single_line_markup
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -26,7 +27,7 @@ def render_evidence_export_page(*, database: ArchiveDatabase | None) -> None:
         st.warning("SQLite database not available. Run ingestion first to export evidence.")
         return
     result = st.session_state.get("web_evidence_export")
-    if result and result.get("database_id") == id(database):
+    if result and result.get("database_id") == id(database) and result.get("revision") == database.change_revision():
         _render_export_result(database, result)
         return
     st.markdown("<h1 class='page-title'>Prepare your evidence report</h1>", unsafe_allow_html=True)
@@ -93,9 +94,7 @@ def _render_export_controls(db: ArchiveDatabase) -> None:
         return
     st.caption(f"{preview['total']} saved {'finding matches' if preview['total'] == 1 else 'findings match'} these filters.")
     if preview["total"] > 10000:
-        st.warning(
-            "The exporter includes at most 10,000 findings. Narrow the filters to include the complete matching collection."
-        )
+        st.warning("The preview lists the first 10,000 findings. The report includes every matching finding.")
     _render_scope_preview(preview["items"])
     _review_notice()
     if not preview["items"]:
@@ -163,15 +162,23 @@ def _generate_export(db: ArchiveDatabase, values: dict[str, Any]) -> None:
             **artifact,
             "items": items,
             "database_id": id(db),
+            # Read after generation: a local export records a custody event of its own.
+            "revision": db.change_revision(),
         }
     except Exception as exc:
         logger.exception("Evidence report generation failed")
-        if isinstance(exc, ValueError):
-            st.error(f"Report not saved: {exc}")
-        else:
-            st.error("The report could not be prepared. Check the output destination and archive diagnostics, then try again.")
+        st.error(_export_error(exc))
         return
     st.rerun()
+
+
+def _export_error(exc: Exception) -> str:
+    """Say what happened to the file; only expected failures are quoted."""
+    if isinstance(exc, ExportNotLoggedError):
+        return str(exc)
+    if isinstance(exc, ValueError):
+        return f"Report not saved: {exc}"
+    return "The report could not be prepared. Check the output destination and archive diagnostics, then try again."
 
 
 def _render_export_result(db: ArchiveDatabase, result: dict[str, Any]) -> None:
@@ -215,9 +222,11 @@ def _render_export_result(db: ArchiveDatabase, result: dict[str, Any]) -> None:
             else "Finding details and source identifiers; no full-message appendix",
         }
         st.markdown(
-            "<dl class='export-detail'>"
-            + "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>" for label, value in fields.items())
-            + "</dl>",
+            single_line_markup(
+                "<dl class='export-detail'>"
+                + "".join(f"<div><dt>{escape(label)}</dt><dd>{escape(str(value))}</dd></div>" for label, value in fields.items())
+                + "</dl>"
+            ),
             unsafe_allow_html=True,
         )
         _review_notice()
@@ -234,13 +243,15 @@ def _render_included_findings(db: ArchiveDatabase, items: list[dict[str, Any]]) 
     for item in items[:20]:
         verified = bool(item.get("verified"))
         st.markdown(
-            "<div class='export-finding'>"
-            f"<span class='register'>F-{int(item['id']):04d} · {escape(str(item.get('category') or ''))} · "
-            f"{escape(relevance_label(item.get('relevance')))} · {'text match' if verified else 'unverified'}</span>"
-            f"<h3>{escape(str(item.get('subject') or '(no subject)'))}</h3>"
-            f"<blockquote class='evidence-quote{'' if verified else ' is-unmatched'}'>"
-            f"{escape(str(item.get('key_quote') or ''))}</blockquote>"
-            f"<h4>Why it matters</h4><p>{escape(str(item.get('summary') or ''))}</p></div>",
+            single_line_markup(
+                "<div class='export-finding'>"
+                f"<span class='register'>F-{int(item['id']):04d} · {escape(str(item.get('category') or ''))} · "
+                f"{escape(relevance_label(item.get('relevance')))} · {'text match' if verified else 'unverified'}</span>"
+                f"<h3>{escape(str(item.get('subject') or '(no subject)'))}</h3>"
+                f"<blockquote class='evidence-quote{'' if verified else ' is-unmatched'}'>"
+                f"{escape(str(item.get('key_quote') or ''))}</blockquote>"
+                f"<h4>Why it matters</h4><p>{escape(str(item.get('summary') or ''))}</p></div>"
+            ),
             unsafe_allow_html=True,
         )
         with st.expander(f"View source for finding {item['id']}"):

@@ -19,7 +19,7 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
         """Manage progressive scan sessions for multi-pass archive review.
 
         action='status': view session stats (seen UIDs, candidate counts by label/phase).
-        action='flag': flag UIDs as candidates with a label and phase marker.
+        action='flag': flag UIDs as candidates with a label and phase marker; flagging one again replaces both.
         action='candidates': list flagged candidates, optionally filtered by label/phase.
         action='reset': clear session. Use scan_id='__all__' to clear all sessions.
         """
@@ -36,7 +36,7 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
                 return json_error("uids is required for action='flag'.")
             if not params.label:
                 return json_error("label is required for action='flag'.")
-            added, total = scan_session.flag_candidates(
+            added, updated, total = scan_session.flag_candidates(
                 params.scan_id,
                 uids=params.uids,
                 label=params.label,
@@ -46,6 +46,7 @@ def register(mcp_instance: Any, deps: ToolDepsProto) -> None:
             return json_response(
                 {
                     "flagged": added,
+                    "updated": updated,
                     "total_candidates": total,
                     "scan_id": params.scan_id,
                 }

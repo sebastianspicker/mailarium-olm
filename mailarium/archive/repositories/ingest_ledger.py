@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from ..locking import ArchiveRepository, archive_repository
 from ..session import ArchiveSession
 from ..sql import sql_in_placeholders as _sql_in_placeholders
-from .custody import CustodyRepository
+from .custody import CustodyRepository, compute_content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,6 @@ class IngestLedgerRepository(ArchiveRepository):
             ),
         )
         self.conn.commit()
-        self._update_terminal_ingest_checkpoint(run_id, stats, status="completed")
 
     def record_ingestion_failure(self, run_id: int, *, error_message: str, stats: dict | None = None) -> None:
         """Record that an ingestion run failed instead of leaving it as running."""
@@ -131,22 +130,12 @@ class IngestLedgerRepository(ArchiveRepository):
                 "emails_inserted": stats.get("emails_inserted", 0),
             },
         )
-        self._update_terminal_ingest_checkpoint(run_id, stats, status="failed")
-
-    def _update_terminal_ingest_checkpoint(self, run_id: int, stats: dict, *, status: str) -> None:
-        """Mirror terminal ingestion state into its resumable checkpoint row."""
-        run_row = self.conn.execute("SELECT olm_path FROM ingestion_runs WHERE id = ?", (run_id,)).fetchone()
-        if run_row is not None:
-            self.update_ingest_checkpoint(
-                run_id=run_id,
-                olm_path=str(run_row["olm_path"] or ""),
-                last_batch_ordinal=0,
-                emails_parsed=int(stats.get("emails_parsed", 0) or 0),
-                emails_inserted=int(stats.get("emails_inserted", 0) or 0),
-                last_email_uid="",
-                status=status,
-                commit=True,
-            )
+        # The counters stay as committed: these stats count parsed messages, also those that were never stored.
+        self.conn.execute(
+            "UPDATE ingest_checkpoints SET status='failed', updated_at=datetime('now') WHERE run_id = ?",
+            (run_id,),
+        )
+        self.conn.commit()
 
     def update_ingest_checkpoint(
         self,
@@ -163,6 +152,7 @@ class IngestLedgerRepository(ArchiveRepository):
     ) -> bool:
         """Upsert resumable ingest checkpoint state for one run."""
         started = time.monotonic()
+        external_transaction = self.conn.in_transaction
         try:
             self.conn.execute(
                 """
@@ -211,21 +201,29 @@ class IngestLedgerRepository(ArchiveRepository):
                     emails_inserted,
                     exc_info=True,
                 )
+                if not external_transaction:
+                    self.conn.rollback()
                 return False
             raise
 
-    def latest_ingest_checkpoint(self, *, olm_path: str) -> dict | None:
-        """Return the most recent resumable checkpoint for one OLM path."""
+    def latest_ingest_checkpoint(self, *, olm_path: str, file_size_bytes: int) -> dict | None:
+        """Return the checkpoint of the newest run for one OLM path if that run is unfinished and read the same file size.
+
+        A failed checkpoint without a batch comes from a release that counted messages it had not stored; resuming
+        there would skip them.
+        """
         row = self.conn.execute(
             """
-            SELECT *
-            FROM ingest_checkpoints
-            WHERE olm_path = ?
-              AND status IN ('running', 'failed')
-            ORDER BY updated_at DESC, run_id DESC
-            LIMIT 1
+            SELECT checkpoint.*
+            FROM ingest_checkpoints AS checkpoint
+            JOIN ingestion_runs AS run ON run.id = checkpoint.run_id
+            WHERE run.id = (SELECT MAX(id) FROM ingestion_runs WHERE olm_path = ?)
+              AND run.status IN ('running', 'failed')
+              AND checkpoint.status IN ('running', 'failed')
+              AND NOT (checkpoint.status = 'failed' AND checkpoint.last_batch_ordinal = 0 AND checkpoint.last_email_uid = '')
+              AND run.file_size_bytes = ?
             """,
-            (olm_path,),
+            (olm_path, file_size_bytes),
         ).fetchone()
         return dict(row) if row else None
 
@@ -241,6 +239,15 @@ class IngestLedgerRepository(ArchiveRepository):
     # ------------------------------------------------------------------
     # Per-message ingest state
     # ------------------------------------------------------------------
+
+    def record_body_fingerprint(self, email_uid: str, body_text: str, *, commit: bool = True) -> None:
+        """Store the length and content hash that belong to a rewritten message body."""
+        self.conn.execute(
+            "UPDATE emails SET body_length = ?, content_sha256 = ? WHERE uid = ?",
+            (len(body_text), compute_content_hash(body_text) if body_text else None, email_uid),
+        )
+        if commit:
+            self.conn.commit()
 
     def mark_ingest_batch_pending(
         self,
@@ -319,6 +326,41 @@ class IngestLedgerRepository(ArchiveRepository):
         if commit:
             self.conn.commit()
 
+    def mark_vectors_completed(self, email_uids: list[str], *, commit: bool = True) -> None:
+        """Mark messages whose text vectors were rebuilt outside a normal ingest batch as complete.
+
+        Image vectors are not rebuilt from stored text: a message that lost them counts as not
+        requested, so the next ingest with image embedding restores them.
+        """
+        self.conn.executemany(
+            """UPDATE email_ingest_state AS state
+               SET vector_status = 'completed',
+                   vector_chunk_count = (SELECT COUNT(*) FROM vector_chunks WHERE email_uid = state.email_uid),
+                   image_status = CASE
+                       WHEN image_chunk_count > 0 AND NOT EXISTS(
+                           SELECT 1 FROM vector_chunks WHERE email_uid = state.email_uid AND embedding_space = 'image'
+                       ) THEN 'not_requested' ELSE image_status END,
+                   last_error = '',
+                   updated_at = datetime('now')
+               WHERE email_uid = ?""",
+            [(uid,) for uid in email_uids],
+        )
+        if commit:
+            self.conn.commit()
+
+    def mark_images_completed(self, rows: list[dict[str, object]], *, commit: bool = True) -> None:
+        """Record image vectors added to already stored messages without touching their other states."""
+        self.conn.executemany(
+            """UPDATE email_ingest_state
+               SET image_status = ?, image_chunk_count = ?,
+                   vector_chunk_count = body_chunk_count + attachment_chunk_count + ?,
+                   updated_at = datetime('now')
+               WHERE email_uid = ?""",
+            [(row["image_status"], row["image_chunk_count"], row["image_chunk_count"], row["email_uid"]) for row in rows],
+        )
+        if commit:
+            self.conn.commit()
+
     def degraded_attachment_ingest_uids(self) -> set[str]:
         """Return messages whose ingest ledger records degraded or unsupported attachment extraction."""
         rows = self.conn.execute(
@@ -326,16 +368,18 @@ class IngestLedgerRepository(ArchiveRepository):
         ).fetchall()
         return {str(row["email_uid"]) for row in rows if str(row["email_uid"] or "")}
 
-    def attachment_statuses(self, email_uids: list[str]) -> dict[str, str]:
-        """Return the recorded attachment status for each selected message that has a ledger row."""
+    def ingest_states(self, email_uids: list[str]) -> dict[str, dict[str, str]]:
+        """Return the recorded vector, attachment, and image status for each selected message that has a ledger row."""
         selected = [str(uid) for uid in dict.fromkeys(email_uids) if str(uid or "")]
         if not selected:
             return {}
         rows = self.conn.execute(
-            f"SELECT email_uid, attachment_status FROM email_ingest_state WHERE email_uid IN ({_sql_in_placeholders(selected)})",  # nosec B608
+            "SELECT email_uid, vector_status, attachment_status, image_status FROM email_ingest_state "
+            f"WHERE email_uid IN ({_sql_in_placeholders(selected)})",  # nosec B608
             selected,
         ).fetchall()
-        return {str(row["email_uid"]): str(row["attachment_status"] or "") for row in rows}
+        columns = ("vector_status", "attachment_status", "image_status")
+        return {str(row["email_uid"]): {column: str(row[column] or "") for column in columns} for row in rows}
 
     def ingest_state_chunk_counts(self, email_uid: str) -> sqlite3.Row | None:
         """Return the recorded body and image chunk counts for one message, if any."""
@@ -350,13 +394,13 @@ class IngestLedgerRepository(ArchiveRepository):
         attachment_required: bool = False,
     ) -> set[str]:
         """Return UIDs whose relational and vector ingest state is complete enough to skip."""
-        manageres = ["state.vector_status = 'completed'"]
+        conditions = ["state.vector_status = 'completed'"]
         if attachment_required:
-            manageres.append("(state.attachment_status = 'completed' OR emails.has_attachments = 0)")
+            conditions.append("(state.attachment_status = 'completed' OR emails.has_attachments = 0)")
         rows = self.conn.execute(
             "SELECT state.email_uid "
             "FROM email_ingest_state AS state "
             "JOIN emails ON emails.uid = state.email_uid "
-            f"WHERE {' AND '.join(manageres)}",  # nosec B608
+            f"WHERE {' AND '.join(conditions)}",  # nosec B608
         ).fetchall()
         return {str(row["email_uid"]) for row in rows if str(row["email_uid"] or "")}

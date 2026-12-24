@@ -44,17 +44,25 @@ class SemanticSearch:
             ValueError: If ``top_k`` is non-positive or exceeds the supported
                 retrieval limit.
         """
-        requested = self._requested_limit(top_k)
+        return self.candidates(query, self._requested_limit(top_k), where=where)[0]
+
+    def candidates(self, query: str, requested: int, *, where: dict[str, Any] | None = None) -> tuple[list[SearchResult], bool]:
+        """Collect up to ``requested`` visible text and image rows, which may exceed the public limit.
+
+        The flag tells whether no further row exists, so that a short list is not mistaken for the end of the archive
+        when hidden mail filled the batch.
+        """
         fetch_size = self._initial_fetch_size(requested)
         query_embedding: list[list[float]] | None = None
         for _ in range(_MAX_FETCH_ATTEMPTS):
             results, query_embedding = self._text_batch(query, fetch_size, where, query_embedding)
             merged = self._image_search.merge(query, results, fetch_size, where=where)
             active = self._visibility.visible(merged)
+            exhausted = len(merged) < fetch_size and len(active) <= requested
             if _is_complete(active, merged, requested, fetch_size):
-                return active[:requested]
+                return active[:requested], exhausted
             fetch_size = min(MAX_FETCH_SIZE, fetch_size * 2)
-        return active[:requested]
+        return active[:requested], False
 
     def _requested_limit(self, top_k: int | None) -> int:
         """Validate and resolve the public semantic-search result limit."""

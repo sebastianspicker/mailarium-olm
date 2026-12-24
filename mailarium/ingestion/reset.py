@@ -39,6 +39,8 @@ def reset_index(args: argparse.Namespace) -> None:
         args.vector_index_path or settings.vector_index_path,
         field_name="vector_index_path",
     )
+    if not Path(sqlite_file).is_file():
+        raise FileNotFoundError(f"SQLite database not found: {sqlite_file}")
     database = open_archive_database(str(sqlite_file))
     try:
         counts = database.vector_maintenance.reset_vector_data()

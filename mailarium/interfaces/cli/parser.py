@@ -46,6 +46,11 @@ def _positive_int_arg(value: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _non_negative_int_arg(value: str) -> int:
+    """Parse an integer argument that may be zero."""
+    return 0 if value.strip() == "0" else _positive_int_arg(value)
+
+
 def _top_k_int(value: str) -> int:
     """Parse and validate the top-k parameter.
 
@@ -150,7 +155,7 @@ def _add_search_filters(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--topic", type=int, default=None, metavar="TOPIC_ID", help="Filter by topic ID.")
     parser.add_argument("--cluster-id", type=int, default=None, metavar="CLUSTER_ID", help="Filter by cluster ID.")
-    parser.add_argument("--expand-query", action="store_true", help="Expand query with related terms.")
+    parser.add_argument("--expand-query", action="store_true", help="Append related keywords, if the archive stores any.")
     parser.add_argument(
         "--scope",
         type=_scope_arg,
@@ -286,6 +291,8 @@ def _add_evidence_subcommands(subparsers: Any) -> None:
     ev_list = evidence_sub.add_parser("list", help="List evidence items.")
     ev_list.add_argument("--category", default=None, help="Filter by category.")
     ev_list.add_argument("--min-relevance", type=int, choices=[1, 2, 3, 4, 5], default=None, help="Minimum relevance.")
+    ev_list.add_argument("--limit", type=_positive_int_arg, default=100, help="Items shown, oldest first (default: 100).")
+    ev_list.add_argument("--offset", type=_non_negative_int_arg, default=0, help="Matching items to skip (default: 0).")
 
     ev_export = evidence_sub.add_parser("export", help="Export evidence report.")
     ev_export.add_argument("output_path", help="Output file path.")
@@ -390,25 +397,26 @@ def _add_training_admin_topic_subcommands(subparsers: Any) -> None:
     topics_build = topics_sub.add_parser("build", help="Build topics and clusters.")
     topics_build.add_argument(
         "--n-topics",
-        type=int,
+        type=_positive_int_arg,
         default=20,
         dest="n_topics",
         help="Number of NMF topics to extract (default: 20).",
     )
     topics_build.add_argument(
         "--n-clusters",
-        type=int,
+        type=_positive_int_arg,
         default=None,
         dest="n_clusters",
         help="Number of clusters (default: auto-detect).",
     )
-    topics_build.add_argument(
+    skipped = topics_build.add_mutually_exclusive_group()
+    skipped.add_argument(
         "--skip-topics",
         action="store_true",
         dest="skip_topics",
         help="Skip NMF topic modeling, run clustering only.",
     )
-    topics_build.add_argument(
+    skipped.add_argument(
         "--skip-clusters",
         action="store_true",
         dest="skip_clusters",

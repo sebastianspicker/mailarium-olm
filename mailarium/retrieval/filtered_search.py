@@ -14,18 +14,18 @@ from .retrieval_policy import RetrievalPolicy, apply_scope_context, resolve_retr
 if TYPE_CHECKING:
     from mailarium.platform.settings import Settings
 
-    from .dense import DenseRetriever
     from .diagnostics import SearchDiagnostics
+    from .filter_resolution import FilterResolver, MatchingMessages
     from .hybrid import HybridFusion
     from .models import SearchRequest, SearchResult
-    from .query_encoding import QueryEncoder
     from .query_expansion import QueryExpansion
     from .reranking import ResultReranker
     from .semantic_filters import SemanticFilterResolver
     from .semantic_search import SemanticSearch
     from .visibility import ResultVisibility
 
-_MAX_FETCH_ATTEMPTS = 6
+# An unfiltered search only refetches to replace further chunks of emails it already found.
+_MAX_UNFILTERED_ATTEMPTS = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,24 +49,22 @@ class FilteredSearch:
         *,
         settings: Settings,
         semantic_search: SemanticSearch,
-        dense: DenseRetriever,
-        encoder: QueryEncoder,
         hybrid: HybridFusion,
         reranker: ResultReranker,
         visibility: ResultVisibility,
         semantic_filters: SemanticFilterResolver,
+        filter_resolver: FilterResolver,
         expansion: QueryExpansion,
         diagnostics: SearchDiagnostics,
     ) -> None:
         """Compose the candidate, filtering, and diagnostics collaborators for one engine."""
         self._settings = settings
         self._semantic_search = semantic_search
-        self._dense = dense
-        self._encoder = encoder
         self._hybrid = hybrid
         self._reranker = reranker
         self._visibility = visibility
         self._semantic_filters = semantic_filters
+        self._filter_resolver = filter_resolver
         self._expansion = expansion
         self._diagnostics = diagnostics
 
@@ -204,56 +202,66 @@ class FilteredSearch:
         self._diagnostics.set_search_debug(debug)
 
     def _execute(self, plan: SearchPlan, filters: SearchFilters) -> list[SearchResult]:
-        """Fetch, filter, and deduplicate candidates until the requested result limit is met."""
+        """Collect enough matching emails, then rerank and cut them to the requested limit."""
+        matches = self._matching_emails(plan, filters)
+        if plan.use_rerank and matches:
+            matches = self._reranker.rerank(plan.query, matches, plan.top_k)
+            if filters.min_score is not None:
+                matches = [result for result in matches if (1.0 - result.distance) >= filters.min_score]
+        return matches[: plan.top_k]
+
+    def _matching_emails(self, plan: SearchPlan, filters: SearchFilters) -> list[SearchResult]:
+        """Fetch, filter, and deduplicate candidates until the requested result limit is met.
+
+        When the first batch leaves a filtered search short, the filters are resolved to message ids, and only those
+        messages are ranked from then on. Filters that cannot be resolved keep widening the ranked batch.
+        """
         fetch_size = plan.fetch_size
-        query_embedding: list[list[float]] | None = None
-        deduped: list[SearchResult] = []
-        for _ in range(_MAX_FETCH_ATTEMPTS):
-            raw_candidates, raw_count, query_embedding = self._collect_candidates(plan, fetch_size, query_embedding)
-            deduped = self._post_process_candidates(plan, filters, raw_candidates)
-            # Rows dropped by post-rerank min_score are no shortfall: a larger fetch reranks to the same top rows.
-            if len(deduped) >= plan.top_k or raw_count < fetch_size or fetch_size >= MAX_FETCH_SIZE:
-                break
-            fetch_size = min(fetch_size * 2, MAX_FETCH_SIZE)
-        if plan.use_rerank and filters.min_score is not None:
-            deduped = [result for result in deduped if (1.0 - result.distance) >= filters.min_score]
-        return deduped[: plan.top_k]
+        matching: MatchingMessages | None = None
+        attempt = 1
+        while True:
+            candidates, exhausted = self._collect_candidates(plan, fetch_size, matching)
+            deduped = _deduplicate_by_email(filters.apply(self._visibility.visible(candidates), use_rerank=plan.use_rerank))
+            if len(deduped) >= plan.top_k or exhausted or _below_min_score(plan, filters, candidates):
+                return deduped
+            if attempt == 1:
+                matching = self._filter_resolver.resolve(filters, with_chunk_ids=plan.use_hybrid)
+            if matching is None or attempt > 1:
+                if fetch_size >= MAX_FETCH_SIZE or (not filters.has_filters and attempt >= _MAX_UNFILTERED_ATTEMPTS):
+                    self._diagnostics.record_search_debug("results_may_be_incomplete", True)
+                    return deduped
+                fetch_size = min(fetch_size * 2, MAX_FETCH_SIZE)
+            attempt += 1
 
     def _collect_candidates(
         self,
         plan: SearchPlan,
         fetch_size: int,
-        query_embedding: list[list[float]] | None,
-    ) -> tuple[list[SearchResult], int, list[list[float]] | None]:
-        """Collect dense candidates and optionally merge hybrid keyword results."""
-        if fetch_size <= MAX_TOP_K:
-            raw_candidates = self._semantic_search.search(plan.query, top_k=fetch_size)
-        else:
-            if query_embedding is None:
-                query_embedding = self._encoder.encode(plan.query)
-            raw_candidates = self._dense.query_with_embedding(query_embedding, fetch_size)
-        raw_count = len(raw_candidates)
+        matching: MatchingMessages | None,
+    ) -> tuple[list[SearchResult], bool]:
+        """Collect text and image candidates, optionally merged with keyword results, and whether there are no more."""
+        candidates, exhausted = self._semantic_search.candidates(
+            plan.query, fetch_size, where=matching.where if matching else None
+        )
         if plan.use_hybrid:
-            raw_candidates = self._hybrid.merge(
+            candidates = self._hybrid.merge(
                 plan.lexical_query,
-                raw_candidates,
+                candidates,
                 fetch_size,
                 retrieval_policy=plan.retrieval_policy,
+                allowed_ids=matching.chunk_ids if matching else None,
             )
-        return raw_candidates, raw_count, query_embedding
+        return candidates, exhausted
 
-    def _post_process_candidates(
-        self,
-        plan: SearchPlan,
-        filters: SearchFilters,
-        raw_candidates: list[SearchResult],
-    ) -> list[SearchResult]:
-        """Apply visibility, filters, deduplication, and reranking."""
-        filtered = filters.apply(self._visibility.visible(raw_candidates), use_rerank=plan.use_rerank)
-        deduped = _deduplicate_by_email(filtered)
-        if plan.use_rerank and deduped:
-            deduped = self._reranker.rerank(plan.query, deduped, plan.top_k)
-        return deduped
+
+def _below_min_score(plan: SearchPlan, filters: SearchFilters, candidates: list[SearchResult]) -> bool:
+    """Report that the ranked batch already reaches below ``min_score``, so a larger one adds no match."""
+    if filters.min_score is None or plan.use_rerank or plan.use_hybrid:
+        return False
+    # Image rows have no comparable score and are exempt from min_score, so a larger batch may add some.
+    return all(row.score_calibration == "calibrated" for row in candidates) and any(
+        row.score < filters.min_score for row in candidates
+    )
 
 
 def _semantic_failure_debug(

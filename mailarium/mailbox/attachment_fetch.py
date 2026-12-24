@@ -17,9 +17,8 @@ from typing import TYPE_CHECKING, Any
 from mailarium.model.attachment_profiles import is_document_name
 
 from .accounts import MailboxAccounts, _discovered_mail_folders, gateway_session
-from .ews.errors import EWSValidationError
 from .policy import MailboxRuntimePolicy
-from .sync import _AttachmentContentBudget, _content_limit_reason, _synchronized_items
+from .sync import _AttachmentContentBudget, _content_limit_reason, _synchronized_items, read_attachment
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -100,7 +99,11 @@ class _FetchRun:
         watermark: str | None = None
         while True:
             delta = gateway.sync_folder_items(folder_id, watermark=watermark, max_changes=100)
-            for item in _synchronized_items(gateway, delta):
+            items, unavailable = _synchronized_items(gateway, delta, attachments_only=True)
+            if unavailable:
+                skipped = self.counters["skipped"]
+                skipped["item_unavailable"] = skipped.get("item_unavailable", 0) + len(unavailable)
+            for item in items:
                 self.counters["items_seen"] += 1
                 target = by_message_key.get(hashlib.sha256((item.internet_message_id or "").encode()).hexdigest())
                 if not item.internet_message_id or target is None:
@@ -135,14 +138,9 @@ class _FetchRun:
                     return
                 continue
             allowed = min(self.policy.max_attachment_bytes, item_remaining, self.budget.remaining_bytes)
-            try:
-                content = gateway.get_attachment(remote.attachment_id, max_content_bytes=allowed).content
-            except EWSValidationError:  # the declared size understated the content
-                content = None
-                reason = "attachment_content_exceeds_max_bytes"
-            if content is None or len(content) > allowed:
-                too_large = reason or content is not None
-                self._skip(entry, "attachment_content_exceeds_max_bytes" if too_large else "attachment_content_unavailable")
+            content, reason = read_attachment(gateway, remote.attachment_id, allowed)
+            if content is None:
+                self._skip(entry, reason)
                 continue
             item_remaining -= len(content)
             self.budget.consume(len(content))

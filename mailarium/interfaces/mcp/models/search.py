@@ -9,6 +9,7 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from mailarium.platform.validation import MAX_SCOPE_LENGTH, normalize_scope
 
 from .base import (
+    MAX_OFFSET,
     DateRangeInput,
     MessageSearchFilterInput,
     PlainInput,
@@ -16,6 +17,7 @@ from .base import (
     _validate_olm_path,
     _validate_output_path,
     _validate_runtime_path,
+    refuse_unused,
 )
 
 # ── Core Search Inputs ───────────────────────────────────────
@@ -67,12 +69,12 @@ class EmailSearchStructuredInput(DateRangeInput, MessageSearchFilterInput, Stric
     )
     expand_query: bool = Field(
         default=False,
-        description="Expand query with semantically related terms for better recall.",
+        description="Append related keywords stored in the archive. Without stored keywords the query stays unchanged.",
         validation_alias=AliasChoices("expand_query", "query_expansion"),
     )
     category: str | None = Field(
         default=None,
-        description="Filter by Outlook category name (partial match). E.g., 'Meeting'.",
+        description="Filter by the exact Outlook category name, ignoring case. E.g., 'Meeting'.",
     )
     is_calendar: bool | None = Field(
         default=None,
@@ -280,6 +282,13 @@ class EmailIngestInput(StrictInput):
         """Resolve optional SQLite overrides within the permitted runtime boundary."""
         return _validate_runtime_path(value, field_name="sqlite_path")
 
+    @model_validator(mode="after")
+    def both_target_paths_or_neither(self):
+        """Keep one archive from being paired with another archive's vector index."""
+        if (self.vector_index_path is None) != (self.sqlite_path is None):
+            raise ValueError("Provide both vector_index_path and sqlite_path, or neither.")
+        return self
+
 
 # ── Export & Browse Inputs ──────────────────────────────────
 
@@ -334,7 +343,7 @@ class EmailExportInput(StrictInput):
 class BrowseInput(DateRangeInput, PlainInput):
     """Input for paginated email browsing, category listing, and calendar browsing."""
 
-    offset: int = Field(default=0, ge=0, description="Starting position.")
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET, description="Starting position.")
     limit: int = Field(default=10, ge=1, le=50, description="Emails per page.")
     folder: str | None = Field(default=None, description="Filter by folder (exact match).")
     sender: str | None = Field(default=None, description="Filter by sender (partial match).")
@@ -359,6 +368,25 @@ class BrowseInput(DateRangeInput, PlainInput):
         default=False,
         description="If true, return category list with counts instead of emails.",
     )
+
+    @model_validator(mode="after")
+    def calendar_filters(self):
+        """Reject filters that the category or calendar listing cannot apply."""
+        if self.list_categories:
+            refuse_unused(
+                "list_categories=true",
+                self,
+                ("sender", "folder", "category", "date_from", "date_to", "is_calendar", "include_body"),
+            )
+        if self.is_calendar is False:
+            raise ValueError("is_calendar=false is not supported: omit is_calendar to browse all emails.")
+        if self.is_calendar:
+            unsupported = [name for name in ("folder", "sender", "category") if getattr(self, name) is not None]
+            if self.sort_order != "desc":
+                unsupported.append("sort_order")
+            if unsupported:
+                raise ValueError(f"is_calendar=true cannot be combined with {', '.join(unsupported)}.")
+        return self
 
 
 class EmailDeepContextInput(StrictInput):
@@ -390,6 +418,11 @@ class EmailDeepContextInput(StrictInput):
         ge=0,
         description="Max body text chars (0=unlimited, None=use profile default).",
     )
+    body_offset: int = Field(
+        default=0,
+        ge=0,
+        description="Start position in the body; pass next_body_offset from the previous response to read on.",
+    )
 
 
 # ── Discovery & Scan Inputs ─────────────────────────────────
@@ -409,6 +442,13 @@ class EmailDiscoveryInput(StrictInput):
     sender: str | None = Field(default=None, description="Filter keywords by sender email.")
     folder: str | None = Field(default=None, description="Filter keywords by folder name.")
     limit: int = Field(default=30, ge=1, le=200, description="Max results to return.")
+
+    @model_validator(mode="after")
+    def supported_filters(self):
+        """Reject filters that suggestions cannot apply."""
+        if self.mode == "suggestions":
+            refuse_unused("mode='suggestions'", self, ("sender", "folder"))
+        return self
 
 
 class EmailScanInput(StrictInput):

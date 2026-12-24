@@ -32,13 +32,13 @@ def render_forensic_text(raw_body_text: str, raw_body_html: str, raw_source: str
     """Build a visible-text forensic body without retrieval-specific stripping."""
     if raw_body_text.strip():
         if looks_like_html(raw_body_text):
-            text = html_to_text(raw_body_text)
+            text = html_to_text(raw_body_text, strip_quoted=False)
             source = "raw_body_text_html"
         else:
             text = clean_text(raw_body_text)
             source = "raw_body_text"
     elif raw_body_html.strip():
-        text = html_to_text(raw_body_html)
+        text = html_to_text(raw_body_html, strip_quoted=False)
         source = "raw_body_html"
     elif raw_source.strip():
         source_body_text, source_body_html = extract_body_from_source(raw_source)
@@ -46,7 +46,7 @@ def render_forensic_text(raw_body_text: str, raw_body_html: str, raw_source: str
             text = clean_text(source_body_text)
             source = "raw_source_text"
         elif source_body_html.strip():
-            text = html_to_text(source_body_html)
+            text = html_to_text(source_body_html, strip_quoted=False)
             source = "raw_source_html"
         else:
             text = ""

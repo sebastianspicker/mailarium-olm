@@ -12,6 +12,92 @@ IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", 
 """Image attachment extensions shared by ingestion and retrieval adapters."""
 
 
+TEXT_EXTENSIONS = frozenset(
+    {
+        ".txt",
+        ".csv",
+        ".log",
+        ".md",
+        ".json",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".tsv",
+        ".rst",
+        ".ics",
+        ".ical",
+        ".vcs",
+        ".rtf",
+    }
+)
+
+SKIP_EXTENSIONS = frozenset(
+    {
+        ".msg",
+        ".gz",
+        ".tar",
+        ".rar",
+        ".7z",
+        ".exe",
+        ".dll",
+        ".bin",
+        ".dat",
+        ".iso",
+        ".gif",
+        ".ico",
+        ".svg",
+        ".mp3",
+        ".mp4",
+        ".wav",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".flac",
+        ".ppt",
+    }
+)
+
+_MIME_EXTENSION_MAP = {
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/tab-separated-values": ".tsv",
+    "application/json": ".json",
+    "text/xml": ".xml",
+    "application/xml": ".xml",
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "text/calendar": ".ics",
+    "application/ics": ".ics",
+    "application/rtf": ".rtf",
+    "text/rtf": ".rtf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "message/rfc822": ".eml",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tiff",
+    "image/webp": ".webp",
+}
+
+_RICH_FORMAT_EXTENSIONS = frozenset(
+    {".html", ".htm", ".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".xls", ".ods", ".odt", ".doc", ".eml", ".zip"}
+)
+_KNOWN_EXTENSIONS = TEXT_EXTENSIONS | SKIP_EXTENSIONS | IMAGE_EXTENSIONS | _RICH_FORMAT_EXTENSIONS
+_MIME_OVERRIDE_EXTENSIONS = frozenset({"", ".bin", ".dat"})
+
+
 def is_document_name(name: str | None) -> bool:
     """True for a named file that is not a picture.
 
@@ -22,8 +108,13 @@ def is_document_name(name: str | None) -> bool:
 
 
 _ARCHIVE_EXTENSIONS = frozenset({".zip", ".gz", ".tar", ".rar", ".7z"})
-_TRANSCRIPT_TEXT_EXTENSIONS = frozenset({".txt", ".md", ".log", ".json", ".xml", ".yaml", ".yml", ".rst"})
+_TRANSCRIPT_TEXT_EXTENSIONS = frozenset(
+    {".txt", ".md", ".log", ".json", ".xml", ".yaml", ".yml", ".rst", ".ini", ".cfg", ".conf"}
+)
+_HTML_EXTENSIONS = frozenset({".html", ".htm"})
 _SPREADSHEET_EXTENSIONS = frozenset({".csv", ".tsv", ".xlsx", ".xls", ".xlsm", ".ods"})
+_LEGACY_OFFICE_EXTENSIONS = frozenset({".doc", ".xls"})
+_LEGACY_OFFICE_REASON = "legacy_binary_printable_text_only"
 _CALENDAR_EXTENSIONS = frozenset({".ics", ".ical", ".vcs"})
 
 
@@ -75,6 +166,7 @@ class _QualityInputs:
     ocr_used: bool
     manual_review_required: bool
     support_level: Any
+    printable_text_only: bool = False
 
 
 _DEGRADABLE_PROFILE_DEFINITIONS = {
@@ -134,6 +226,52 @@ _DEGRADABLE_PROFILE_DEFINITIONS = {
         "calendar_text_not_available",
         "Calendar metadata is not currently recoverable as reliable text.",
     ),
+    "text": _DegradableProfileDefinition(
+        _ProfileDefinition(
+            "transcript_text_bundle",
+            "text_bundle",
+            "Transcript-like text bundle",
+            "plain_text_ingestion",
+            "supported",
+            "low",
+            False,
+        ),
+        "reference_only_document",
+        "text_not_available",
+        "The text file is listed, but its content is not currently available.",
+    ),
+    "html": _DegradableProfileDefinition(
+        _ProfileDefinition(
+            "html_document",
+            "text_bundle",
+            "HTML document",
+            "html_text_extraction",
+            "supported",
+            "medium",
+            False,
+            "html_layout_flattened_to_text",
+            ("Page layout, images, and styling are flattened to text.",),
+        ),
+        "reference_only_document",
+        "html_text_not_available",
+        "The HTML file is listed, but its content is not currently available.",
+    ),
+    "presentation": _DegradableProfileDefinition(
+        _ProfileDefinition(
+            "presentation_document",
+            "presentation",
+            "Presentation deck",
+            "slide_text_extraction",
+            "degraded_supported",
+            "medium",
+            False,
+            "slide_layout_and_visual_context_flattened",
+            ("Slide layout and visual emphasis are flattened to text.",),
+        ),
+        "reference_only_presentation",
+        "presentation_text_not_available",
+        "The presentation exists, but reliable extracted text is not currently available.",
+    ),
 }
 
 _NATIVE_PDF_PROFILE = _ProfileDefinition(
@@ -191,9 +329,59 @@ def _get_extension(filename: str) -> str:
     return filename[dot_pos:].lower()
 
 
+def dispatch_extension(filename: str, mime_type: str | None = None) -> str:
+    """Return the extension that decides how an attachment is extracted, recognized with OCR, and described.
+
+    Args:
+        filename: The filename to check.
+        mime_type: Optional MIME type, used when the filename has no extension that names a known format.
+
+    Returns:
+        The determined extension string.
+    """
+    ext = _get_extension(filename)
+    normalized_mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    mime_ext = _MIME_EXTENSION_MAP.get(normalized_mime, "")
+    if mime_ext and (ext in _MIME_OVERRIDE_EXTENSIONS or ext not in _KNOWN_EXTENSIONS):
+        return mime_ext
+    return ext
+
+
+TEXT_CUT_MARKER = "[... content truncated ...]"
+OCR_PAGES_CUT_MARKER = "[... OCR stopped at the page limit; later pages were not read ...]"
+ARCHIVE_MEMBERS_CUT_MARKER = "[... archive member limit reached; members not read: {count} ...]"
+PAGES_WITHOUT_TEXT_MARKER = "[... pages without readable text, possibly scans: {pages} ...]"
+MEMBER_NOT_READ_MARKER = "(not read: {reason})"
+_CUT_LIMITATIONS = (
+    (TEXT_CUT_MARKER, "The text was cut at the extraction limit; the rest of the file is not searchable."),
+    (OCR_PAGES_CUT_MARKER, "Only the first pages were read with OCR; later pages are not searchable."),
+    (
+        ARCHIVE_MEMBERS_CUT_MARKER.partition("{")[0],
+        "Only the first archive members were read; later members are neither listed nor searchable.",
+    ),
+    (PAGES_WITHOUT_TEXT_MARKER.partition("{")[0], "Some pages gave no text, for example because they are scans."),
+    (MEMBER_NOT_READ_MARKER.partition("{")[0], "Some archive members are listed but could not be read."),
+)
+
+
+def pages_without_text(pages: list[int]) -> str:
+    """Return the marker that names pages whose text could not be read; long lists are cut."""
+    shown = ", ".join(map(str, pages[:20])) + (f" and {len(pages) - 20} more" if len(pages) > 20 else "")
+    return PAGES_WITHOUT_TEXT_MARKER.format(pages=shown)
+
+
+def cut_limitations(extracted_text: str) -> list[str]:
+    """Return a limitation for every extraction cut that is marked in the text."""
+    return [limitation for marker, limitation in _CUT_LIMITATIONS if marker in extracted_text]
+
+
+# "no_text" is what the Exchange sync stores.
+_TEXTLESS_STATES = frozenset({"binary_only", "extraction_failed", "no_text", "unsupported"})
+
+
 def _is_degraded(normalized_state: str, normalized_strength: str) -> bool:
     """Return True when the attachment has no usable extracted text."""
-    return normalized_state in {"binary_only", "extraction_failed"} or normalized_strength == "weak_reference"
+    return normalized_state in _TEXTLESS_STATES or normalized_strength in {"weak_reference", "reference_only"}
 
 
 def _apply_degraded_reference(
@@ -226,13 +414,25 @@ def attachment_format_profile(
     text_available: bool = False,
 ) -> dict[str, Any]:
     """Return a stable source-format ingestion profile for one attachment."""
-    ext = _get_extension(filename)
-    normalized_mime = str(mime_type or "").strip().lower()
+    ext = dispatch_extension(filename, mime_type)
+    # A known extension decides alone, as it does during extraction.
+    normalized_mime = "" if ext in _KNOWN_EXTENSIONS else str(mime_type or "").strip().lower()
     normalized_state = str(extraction_state or "").strip().lower()
     normalized_strength = str(evidence_strength or "").strip().lower()
 
     handler = _format_profile_handler(ext, normalized_mime)
-    return handler(normalized_state, normalized_strength, ocr_used, text_available)
+    profile = handler(normalized_state, normalized_strength, ocr_used, text_available)
+    if ext in _LEGACY_OFFICE_EXTENSIONS and profile["support_level"] == "degraded_supported":
+        _apply_legacy_office_fallback(profile)
+    return profile
+
+
+def _apply_legacy_office_fallback(profile: dict[str, Any]) -> None:
+    """Mark text that was filtered out of a binary Office file as incomplete."""
+    limitation = "Only printable character runs were recovered from the binary file; words can be missing or out of order."
+    profile["manual_review_required"] = True
+    profile["degrade_reason"] = _LEGACY_OFFICE_REASON
+    profile["limitations"] = [*profile["limitations"], limitation]
 
 
 def _format_profile_handler(ext: str, mime_type: str):
@@ -278,6 +478,11 @@ def _is_transcript_text_format(ext: str, _mime_type: str) -> bool:
     return ext in _TRANSCRIPT_TEXT_EXTENSIONS
 
 
+def _is_html_format(ext: str, _mime_type: str) -> bool:
+    """Return whether an attachment is an HTML page."""
+    return ext in _HTML_EXTENSIONS
+
+
 def _is_archive_format(ext: str, _mime_type: str) -> bool:
     """Return whether an extension or MIME type identifies an archive."""
     return ext in _ARCHIVE_EXTENSIONS
@@ -313,24 +518,19 @@ def _calendar_handler(state: str, strength: str, _ocr_used: bool, _text_availabl
     return _degradable_profile("calendar", state, strength)
 
 
-def _image_handler(state: str, _strength: str, _ocr_used: bool, text_available: bool) -> dict[str, Any]:
+def _image_handler(state: str, _strength: str, ocr_used: bool, text_available: bool) -> dict[str, Any]:
     """Return the image profile with OCR availability and review requirements."""
-    return _image_profile(state, text_available)
+    return _image_profile(state, ocr_used, text_available)
 
 
-def _text_handler(_state: str, _strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
+def _text_handler(state: str, strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
     """Return the native-text profile for directly decodable attachments."""
-    return _profile(
-        _ProfileDefinition(
-            "transcript_text_bundle",
-            "text_bundle",
-            "Transcript-like text bundle",
-            "plain_text_ingestion",
-            "supported",
-            "low",
-            False,
-        )
-    )
+    return _degradable_profile("text", state, strength)
+
+
+def _html_handler(state: str, strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
+    """Return the profile for HTML files converted to plain text."""
+    return _degradable_profile("html", state, strength)
 
 
 def _archive_handler(state: str, _strength: str, _ocr_used: bool, text_available: bool) -> dict[str, Any]:
@@ -343,21 +543,9 @@ def _email_handler(_state: str, _strength: str, _ocr_used: bool, text_available:
     return _email_profile(text_available)
 
 
-def _presentation_handler(_state: str, _strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
+def _presentation_handler(state: str, strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
     """Return presentation support details and known extraction losses."""
-    return _profile(
-        _ProfileDefinition(
-            "presentation_document",
-            "presentation",
-            "Presentation deck",
-            "slide_text_extraction",
-            "degraded_supported",
-            "medium",
-            False,
-            "slide_layout_and_visual_context_flattened",
-            ("Slide layout and visual emphasis are flattened to text.",),
-        )
-    )
+    return _degradable_profile("presentation", state, strength)
 
 
 def _other_handler(_state: str, _strength: str, _ocr_used: bool, _text_available: bool) -> dict[str, Any]:
@@ -398,6 +586,7 @@ _FORMAT_PROFILE_HANDLERS = (
     (_is_calendar_format, _calendar_handler),
     (_is_image_format, _image_handler),
     (_is_transcript_text_format, _text_handler),
+    (_is_html_format, _html_handler),
     (_is_archive_format, _archive_handler),
     (_is_email_format, _email_handler),
     (_is_presentation_format, _presentation_handler),
@@ -437,8 +626,25 @@ def _degradable_profile(kind: str, state: str, strength: str) -> dict[str, Any]:
     return profile
 
 
-def _image_profile(state: str, text_available: bool) -> dict[str, Any]:
+def _image_profile(state: str, ocr_used: bool, text_available: bool) -> dict[str, Any]:
     """Classify image extraction quality and whether OCR recovery is usable."""
+    if text_available and (state == "ocr_text_extracted" or ocr_used):
+        return _profile(
+            _ProfileDefinition(
+                "image_ocr_text",
+                "image",
+                "Image with OCR text",
+                "ocr_recovered_text",
+                "degraded_supported",
+                "medium",
+                True,
+                "ocr_required_for_image",
+                (
+                    "Text depends on OCR recovery from the image.",
+                    "Fine wording and visual layout should be checked against the original image.",
+                ),
+            )
+        )
     if state == "sidecar_text_extracted" and text_available:
         return _profile(
             _ProfileDefinition(
@@ -564,6 +770,7 @@ def extraction_quality_profile(
                 ocr_used=ocr_used,
                 manual_review_required=profile["manual_review_required"],
                 support_level=format_profile.get("support_level"),
+                printable_text_only=format_profile.get("degrade_reason") == _LEGACY_OFFICE_REASON,
             )
         )
         or {}
@@ -584,9 +791,11 @@ def _is_ocr_text(strength: str, state: str, ocr_used: bool) -> bool:
 def _quality_update_for(inputs: _QualityInputs) -> dict[str, Any] | None:
     """Return the first matching quality update in existing precedence order."""
     state_update = _state_quality_update(inputs.state)
+    is_native_text = _is_native_text(inputs.strength, inputs.state, inputs.ocr_used)
     candidates = (
+        (is_native_text and inputs.printable_text_only, _quality_update("printable_text_recovered", "medium", True)),
         (
-            _is_native_text(inputs.strength, inputs.state, inputs.ocr_used),
+            is_native_text,
             _quality_update("native_text_extracted", "high", inputs.manual_review_required),
         ),
         (_is_ocr_text(inputs.strength, inputs.state, inputs.ocr_used), _quality_update("ocr_text_recovered", "medium", True)),

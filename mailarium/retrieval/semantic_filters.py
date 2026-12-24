@@ -23,6 +23,7 @@ class SemanticFilterResolver:
 
     def allowed_uids(self, *, topic_id: int | None, cluster_id: int | None) -> set[str] | None:
         """Resolve semantic UID constraints, or None when no constraint applies."""
+        self._diagnostics.set_semantic_filter_errors([])
         if not self._database or (topic_id is None and cluster_id is None):
             return None
         return self._resolve(topic_id=topic_id, cluster_id=cluster_id)

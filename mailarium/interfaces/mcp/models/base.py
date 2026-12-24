@@ -13,18 +13,24 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mailarium.platform.repo_paths import (
+    allowed_output_roots,
     validate_local_read_path,
     validate_output_path,
     validate_runtime_path,
 )
 from mailarium.platform.validation import normalize_optional_iso_date
 from mailarium.platform.validation import validate_date_window as ensure_valid_date_window
+
+# Keeps an offset, also after adding a page size, inside SQLite's 64-bit integers.
+MAX_OFFSET = 2**62
 
 
 def _validate_readable_file_path(v: str | None, *, field_name: str = "path") -> str | None:
@@ -57,6 +63,14 @@ def _validate_output_path(v: str | None) -> str | None:
     return None if v is None else str(validate_output_path(v, field_name="Output path"))
 
 
+def _default_output_path(stem: str, suffix: str) -> str:
+    """Name a fresh export below the first configured output root, else below the default one."""
+    roots = allowed_output_roots()
+    root = roots[1] if len(roots) > 1 else roots[0]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    return str(root / "exports" / f"{stem}-{stamp}{suffix}")
+
+
 def _coerce_json_object_input(value: object) -> object:
     """Accept JSON-object strings from MCP wrappers that serialize params eagerly."""
     if not isinstance(value, str):
@@ -83,6 +97,13 @@ class StrictInput(BaseModel):
     def coerce_json_object_string(cls, value: object) -> object:
         """Coerce json object string into the accepted input form."""
         return _coerce_json_object_input(value)
+
+
+def refuse_unused(selected: str, model: BaseModel, unused: Sequence[str]) -> None:
+    """Reject arguments the selected operation ignores; the answer would look filtered although it is not."""
+    given = [name for name in unused if name in model.model_fields_set and getattr(model, name) not in (None, False, "")]
+    if given:
+        raise ValueError(f"{selected} cannot be combined with {', '.join(given)}.")
 
 
 class PlainInput(BaseModel):

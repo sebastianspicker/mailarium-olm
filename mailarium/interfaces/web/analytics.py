@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
-from .presentation import build_register_table_html
+from .presentation import build_register_table_html, single_line_markup
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -157,7 +157,7 @@ def render_network_page(*, database: ArchiveDatabase | None) -> None:
         (
             ("Addresses", f"{int(net_data.get('total_nodes', 0)):,}"),
             ("Connections", f"{int(net_data.get('total_edges', 0)):,}"),
-            ("Groups", f"{len(net_data.get('communities', [])):,}"),
+            ("Groups", f"{int(net_data.get('community_count', 0)):,}"),
         )
     )
 
@@ -169,13 +169,13 @@ def render_network_page(*, database: ArchiveDatabase | None) -> None:
     communities = net_data.get("communities", [])
     if communities:
         _section("Groups that write to each other")
+        if (total := int(net_data.get("community_count", 0))) > 10:
+            st.caption(f"Showing the 10 largest of {total:,} groups.")
         for idx, community in enumerate(communities[:10]):
             members = community.get("members", [])
             with st.expander(f"Group {idx + 1} · {len(members)} {'address' if len(members) == 1 else 'addresses'}"):
-                st.markdown(
-                    "<ul class='member-list'>" + "".join(f"<li>{escape(str(member))}</li>" for member in members[:20]) + "</ul>",
-                    unsafe_allow_html=True,
-                )
+                items = "".join(f"<li>{escape(str(member))}</li>" for member in members[:20])
+                st.markdown(single_line_markup(f"<ul class='member-list'>{items}</ul>"), unsafe_allow_html=True)
                 if len(members) > 20:
                     st.caption(f"Showing 20 of {len(members)} addresses.")
 

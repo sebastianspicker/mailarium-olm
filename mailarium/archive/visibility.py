@@ -15,7 +15,7 @@ _SQL_BATCH_SIZE = 900
 
 def has_tombstoned_mailbox_sources(conn: sqlite3.Connection | None) -> bool:
     """Return whether the canonical database currently has mailbox tombstones."""
-    if conn is None or not _table_exists(conn, "email_sources"):
+    if conn is None:
         return False
     return conn.execute("SELECT 1 FROM email_sources WHERE is_tombstone=1 LIMIT 1").fetchone() is not None
 
@@ -23,7 +23,7 @@ def has_tombstoned_mailbox_sources(conn: sqlite3.Connection | None) -> bool:
 def active_mailbox_uids(conn: sqlite3.Connection | None, uids: Iterable[str]) -> set[str]:
     """Return UIDs visible to default retrieval under mailbox source rules."""
     requested = tuple(dict.fromkeys(str(uid) for uid in uids if str(uid)))
-    if not requested or conn is None or not _table_exists(conn, "email_sources"):
+    if not requested or conn is None:
         return set(requested)
     statuses = _mailbox_source_statuses(conn, requested)
     return {uid for uid in requested if uid not in statuses or statuses[uid][0] or statuses[uid][1]}
@@ -31,12 +31,11 @@ def active_mailbox_uids(conn: sqlite3.Connection | None, uids: Iterable[str]) ->
 
 def _mailbox_source_statuses(conn: sqlite3.Connection, requested: tuple[str, ...]) -> dict[str, tuple[bool, bool]]:
     statuses: dict[str, tuple[bool, bool]] = {}
-    origin = "canonical_preexisting" if _column_exists(conn, "email_sources", "canonical_preexisting") else "0"
     for start in range(0, len(requested), _SQL_BATCH_SIZE):
         batch = requested[start : start + _SQL_BATCH_SIZE]
         rows = conn.execute(
-            "SELECT canonical_email_uid,is_tombstone,"
-            f"{origin} AS canonical_preexisting FROM email_sources WHERE canonical_email_uid IN ({','.join('?' for _ in batch)})",  # nosec B608
+            "SELECT canonical_email_uid,is_tombstone,canonical_preexisting FROM email_sources "
+            f"WHERE canonical_email_uid IN ({','.join('?' for _ in batch)})",  # nosec B608
             batch,
         ).fetchall()
         for uid, tombstone, preexisting in rows:
@@ -49,12 +48,7 @@ def _mailbox_source_statuses(conn: sqlite3.Connection, requested: tuple[str, ...
 def active_source_folders(conn: sqlite3.Connection | None, uids: Iterable[str]) -> dict[str, tuple[str, ...]]:
     """Return deterministic active mailbox folder memberships keyed by UID."""
     requested = tuple(dict.fromkeys(str(uid) for uid in uids if str(uid)))
-    if (
-        not requested
-        or conn is None
-        or not _table_exists(conn, "email_sources")
-        or not _column_exists(conn, "email_sources", "folder_id")
-    ):
+    if not requested or conn is None:
         return {}
     folders: dict[str, set[str]] = {}
     for start in range(0, len(requested), _SQL_BATCH_SIZE):
@@ -76,7 +70,7 @@ def effective_source_folders(conn: sqlite3.Connection | None, canonical_folders:
     canonical = {str(uid).strip(): str(folder or "").strip() for uid, folder in canonical_folders.items() if str(uid).strip()}
     if not canonical:
         return {}
-    if conn is None or not _table_exists(conn, "email_sources"):
+    if conn is None:
         return {uid: (folder,) for uid, folder in canonical.items() if folder}
     projected = {uid: set(folders) for uid, folders in active_source_folders(conn, canonical).items()}
     mapped, preexisting = _mapped_source_uids(conn, canonical)
@@ -89,13 +83,12 @@ def effective_source_folders(conn: sqlite3.Connection | None, canonical_folders:
 def _mapped_source_uids(conn: sqlite3.Connection, canonical_folders: Mapping[str, str]) -> tuple[set[str], set[str]]:
     mapped: set[str] = set()
     preexisting: set[str] = set()
-    origin = "canonical_preexisting" if _column_exists(conn, "email_sources", "canonical_preexisting") else "0"
     requested = tuple(canonical_folders)
     for start in range(0, len(requested), _SQL_BATCH_SIZE):
         batch = requested[start : start + _SQL_BATCH_SIZE]
         rows = conn.execute(
-            "SELECT canonical_email_uid,"
-            f"{origin} AS canonical_preexisting FROM email_sources WHERE canonical_email_uid IN ({','.join('?' for _ in batch)})",  # nosec B608
+            "SELECT canonical_email_uid,canonical_preexisting FROM email_sources "
+            f"WHERE canonical_email_uid IN ({','.join('?' for _ in batch)})",  # nosec B608
             batch,
         ).fetchall()
         for uid, existed in rows:
@@ -116,11 +109,3 @@ def filter_active_mailbox_results[ResultT](results: Sequence[ResultT], *, conn: 
 
 def _metadata_uid(metadata: Any) -> str:
     return str(metadata.get("uid") or metadata.get("email_uid") or "").strip() if isinstance(metadata, Mapping) else ""
-
-
-def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
-
-
-def _column_exists(conn: sqlite3.Connection, table: str, name: str) -> bool:
-    return any(str(row[1]) == name for row in conn.execute(f"PRAGMA table_info({table})"))  # nosec B608

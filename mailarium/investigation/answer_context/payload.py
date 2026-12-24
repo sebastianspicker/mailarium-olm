@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .budgeting import _trim_provenance_for_budget
 from .diagnostics import _public_retrieval_diagnostics
 from .models import AnswerContextPayloadState
 from .policy import _answer_policy, _final_answer_contract
-from .quality import _answer_quality, _citation_reference_payloads
+from .quality import (
+    _answer_quality,
+    _citation_reference,
+    _citation_reference_payloads,
+    _reference_token,
+)
 from .rendering import _render_final_answer
 from .text import _text, _truthy_strings
 from .timeline import _timeline_summary
@@ -36,7 +40,6 @@ def rebuild_sections(
     answer_quality = _answer_quality(
         candidates=candidates,
         attachment_candidates=attachment_candidates,
-        conversation_groups=groups,
     )
     answer_policy = _answer_policy(
         question=params.question,
@@ -78,17 +81,11 @@ def rebuild_runtime_sections(
     )
 
 
-def _public_item(item: dict[str, Any], state: AnswerContextPayloadState) -> dict[str, Any]:
-    """Remove internal thread fields and compact provenance further when response packing was applied."""
+def _public_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Remove internal thread fields."""
     public = dict(item)
     for key in ("thread_group_id", "thread_group_source", "inferred_thread_id"):
         public.pop(key, None)
-    if bool(state.runtime.packing.get("applied")):
-        public.pop("conversation_context", None)
-        public.pop("match_reason", None)
-        provenance = public.get("provenance")
-        if isinstance(provenance, dict):
-            public["provenance"] = _trim_provenance_for_budget(provenance)
     return public
 
 
@@ -117,12 +114,30 @@ def _compact_contract(contract: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _policy_payloads(state: AnswerContextPayloadState) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return full policy contracts unless response budgeting explicitly requires compact forms."""
+def _retained_citations(section: dict[str, Any], retained: list[dict[str, str]]) -> dict[str, Any]:
+    """Filter the citation and alternative lists of one analysis section to evidence still in the payload."""
+    uids = {reference["uid"] for reference in retained}
+    tokens = {_reference_token(reference) for reference in retained}
+    filtered = dict(section)
+    for key, value in section.items():
+        if key in {"cite_candidate_uids", "required_citation_uids", "alternative_candidates"}:
+            filtered[key] = [uid for uid in value if uid in uids]
+        elif key in {"cite_candidate_references", "required_citation_references", "alternative_candidate_references"}:
+            filtered[key] = [reference for reference in value if _reference_token(reference) in tokens]
+        elif key == "required_citation_handles":
+            filtered[key] = [handle for handle in value if handle in tokens]
+    return filtered
+
+
+def _retained_analysis(state: AnswerContextPayloadState) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Return quality, policy, and contract as computed, citing only retained evidence."""
     runtime = state.runtime
-    if not runtime.compact_policy_contract:
-        return runtime.answer_policy, runtime.final_answer_contract
-    return _compact_policy(runtime.answer_policy), _compact_contract(runtime.final_answer_contract)
+    retained = [_citation_reference(item) for item in [*runtime.candidates, *runtime.attachment_candidates]]
+    return (
+        _retained_citations(runtime.answer_quality, retained),
+        _retained_citations(runtime.answer_policy, retained),
+        _retained_citations(runtime.final_answer_contract, retained),
+    )
 
 
 def _search_payload(state: AnswerContextPayloadState) -> dict[str, Any]:
@@ -158,7 +173,10 @@ def _search_payload(state: AnswerContextPayloadState) -> dict[str, Any]:
 def _base_payload(state: AnswerContextPayloadState) -> dict[str, Any]:
     """Assemble counts, public candidates, conversation groups, timeline, policy, and answer contract."""
     runtime = state.runtime
-    policy, contract = _policy_payloads(state)
+    quality, policy, contract = _retained_analysis(state)
+    public_policy, public_contract = policy, contract
+    if runtime.compact_policy_contract:
+        public_policy, public_contract = _compact_policy(policy), _compact_contract(contract)
     total = len(runtime.candidates) + len(runtime.attachment_candidates)
     return {
         "question": runtime.params.question,
@@ -168,18 +186,18 @@ def _base_payload(state: AnswerContextPayloadState) -> dict[str, Any]:
             "attachments": len(runtime.attachment_candidates),
             "total": total,
         },
-        "candidates": [_public_item(item, state) for item in runtime.candidates],
-        "attachment_candidates": [_public_item(item, state) for item in runtime.attachment_candidates],
+        "candidates": [_public_item(item) for item in runtime.candidates],
+        "attachment_candidates": [_public_item(item) for item in runtime.attachment_candidates],
         "conversation_groups": runtime.conversation_groups,
-        "answer_quality": runtime.answer_quality,
+        "answer_quality": quality,
         "timeline": runtime.timeline,
-        "answer_policy": policy,
-        "final_answer_contract": contract,
+        "answer_policy": public_policy,
+        "final_answer_contract": public_contract,
         "final_answer": _render_final_answer(
-            candidates=runtime.candidates,
-            attachment_candidates=runtime.attachment_candidates,
-            answer_policy=runtime.answer_policy,
-            final_answer_contract=runtime.final_answer_contract,
+            candidates=runtime.full_candidates,
+            attachment_candidates=runtime.full_attachment_candidates,
+            answer_policy=policy,
+            final_answer_contract=contract,
         ),
         "evidence_mode": {"requested": runtime.params.evidence_mode},
         "search": _search_payload(state),

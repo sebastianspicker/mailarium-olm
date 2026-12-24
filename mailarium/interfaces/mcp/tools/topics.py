@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from mailarium.interfaces.presentation import serialize_results
+from mailarium.retrieval.scan_session import search_unseen
 
 from ..models.analysis import EmailClustersInput, EmailTopicsInput
 from ..models.search import EmailDiscoveryInput, FindSimilarInput
-from .utils import ToolDepsProto, json_error, json_response, run_with_db
+from .utils import ToolDepsProto, json_error, json_response, run_with_db, scan_response
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -47,7 +48,7 @@ def _register_clusters_tool(mcp: Any, deps: ToolDepsProto) -> None:
 def _register_similar_tool(mcp: Any, deps: ToolDepsProto) -> None:
     """Register the similar tool without coupling it to sibling tool modules."""
 
-    @mcp.tool(name="email_find_similar", annotations=deps.tool_annotations("Find Similar Emails"))
+    @mcp.tool(name="email_find_similar", annotations=deps.scan_annotations("Find Similar Emails"))
     async def email_find_similar(params: FindSimilarInput) -> str:
         """Find emails most similar to a given email or query text.
 
@@ -128,14 +129,12 @@ def _similarity_response(deps: ToolDepsProto, params: FindSimilarInput, query: s
     if query is None:
         return json_error("Provide either uid or query.")
     retriever = deps.get_retriever()
-    results = retriever.search_filtered(
-        query=query,
-        top_k=params.top_k + 1,
-        scope=params.scope,
+    visible_results, scan_payload = search_unseen(
+        params.scan_id,
+        params.top_k,
+        lambda limit: retriever.search_filtered(query=query, top_k=limit, scope=params.scope),
+        skip_uid=params.uid,
     )
-    if params.uid:
-        results = [result for result in results if result.metadata.get("uid") != params.uid]
-    visible_results, scan_payload = _similarity_scan(params.scan_id, results[: params.top_k])
     payload = serialize_results(retriever.settings, query, visible_results)
     from .search import _retrieval_diagnostics
 
@@ -144,13 +143,4 @@ def _similarity_response(deps: ToolDepsProto, params: FindSimilarInput, query: s
         payload["retrieval_diagnostics"] = diagnostics
     if scan_payload:
         payload["_scan"] = scan_payload
-    return json_response(payload)
-
-
-def _similarity_scan(scan_id: str | None, results: list[Any]) -> tuple[list[Any], Any]:
-    """Apply optional scan-session de-duplication to already bounded results."""
-    if not scan_id:
-        return results, None
-    from mailarium.retrieval.scan_session import filter_seen
-
-    return filter_seen(scan_id, results)
+    return scan_response(params.scan_id, payload, visible_results)

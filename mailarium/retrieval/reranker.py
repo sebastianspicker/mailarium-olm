@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
+
+from .offline_loading import offline_model_load
 
 if TYPE_CHECKING:
     from .models import SearchResult
@@ -22,16 +25,19 @@ class CrossEncoderReranker:
         """Record the configured model name and defer loading its reranking backend."""
         self.model_name = model_name or _DEFAULT_MODEL
         self.local_files_only = local_files_only
-        self._model = None
+        self._model: Any | None = None
+        self._load_lock = threading.Lock()
 
     @property
     def model(self) -> Any:
-        """Lazy-load cross-encoder model."""
-        if self._model is None:
-            from sentence_transformers import CrossEncoder
+        """Lazy-load cross-encoder model, once for all threads."""
+        with self._load_lock:
+            if self._model is None:
+                from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self.model_name, local_files_only=self.local_files_only)
-        return self._model
+                with offline_model_load(self.local_files_only):
+                    self._model = CrossEncoder(self.model_name, local_files_only=self.local_files_only)
+            return self._model
 
     def rerank(
         self,
@@ -54,8 +60,11 @@ class CrossEncoderReranker:
         if not results:
             return []
 
+        import torch
+
         pairs = [(query, r.text) for r in results]
-        scores = self.model.predict(pairs)
+        # The library applies the model's own activation by default, which is usually a sigmoid already.
+        scores = self.model.predict(pairs, activation_fn=torch.nn.Identity())
 
         # Convert raw logits to 0-1 via sigmoid, then invert to distance
         import math

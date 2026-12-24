@@ -64,13 +64,14 @@ def _proposal_payload(
     return exact_target, exact_parameters, digest
 
 
-def _remote_identity_metadata(row: sqlite3.Row, generation: int) -> str:
+def _remote_identity_metadata(row: sqlite3.Row, generation: int, updates: Mapping[str, Any] | None = None) -> str:
     try:
         metadata = json.loads(str(row["metadata_json"] or "{}"))
     except json.JSONDecodeError:
         metadata = {}
     if not isinstance(metadata, dict):
         metadata = {}
+    metadata.update(updates or {})
     metadata["sync_generation"] = generation
     return _redacted(metadata)
 
@@ -106,9 +107,9 @@ def _copy_remote_identity(
     metadata_json: str,
 ) -> None:
     cur.execute(
-        "INSERT INTO email_sources(account_id,folder_id,source,source_identity,canonical_email_uid,"
+        "INSERT OR IGNORE INTO email_sources(account_id,folder_id,source,source_identity,canonical_email_uid,"
         "remote_item_id,change_key,is_tombstone,canonical_preexisting,metadata_json,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",  # a parallel sync may have stored the copy already
         (
             account_id,
             destination_folder_id,
@@ -135,6 +136,17 @@ def _move_remote_identity(
     new_change_key: str,
     metadata_json: str,
 ) -> None:
+    known = cur.execute(
+        "SELECT 1 FROM email_sources WHERE account_id=? AND source=? AND remote_item_id=?",
+        (account_id, source, new_remote_item_id),
+    ).fetchone()
+    if known is not None and new_remote_item_id != old_remote_item_id:
+        # A parallel sync already stored the item under its new identity; only the old one is left to retire.
+        cur.execute(
+            "UPDATE email_sources SET is_tombstone=1,updated_at=? WHERE account_id=? AND source=? AND remote_item_id=?",
+            (_stamp(), account_id, source, old_remote_item_id),
+        )
+        return
     cur.execute(
         "UPDATE email_sources SET folder_id=?,source_identity=?,remote_item_id=?,change_key=?,"
         "metadata_json=?,updated_at=? WHERE account_id=? AND source=? AND remote_item_id=?",

@@ -50,7 +50,18 @@ LIVE_CORPUS_TERMS = (
     _term("current", " ", "matter"),
 )
 
+# Local-only material: agent instructions, ledgers, the private test suite, databases, and mailbox exports.
+LOCAL_FILE_PATTERNS = (
+    re.compile(r"(^|/)(?:AGENTS?|CLAUDE|CODEX|GEMINI)\.md$", re.IGNORECASE),
+    re.compile(r"(^|/)\.claude/"),
+    re.compile(r"^tests/"),
+    re.compile(r"(^|/)(?:[^/]*_LEDGER|ALPHA_[^/]*)\.md$", re.IGNORECASE),
+    re.compile(r"\.(?:olm|eml|mbox|pst|msg)$", re.IGNORECASE),
+    re.compile(r"\.(?:db|sqlite3?)(?:-wal|-shm)?$", re.IGNORECASE),
+)
+
 TRACKED_FORBIDDEN_PATH_PATTERNS = (
+    *LOCAL_FILE_PATTERNS,
     re.compile(r"(^|/)\.env$"),
     re.compile(r"(^|/)\.env\.(?![^/]*(?:example|sample|template)$)[^/]+$", re.IGNORECASE),
     re.compile(r"(^|/)(?:live|prod(?:uction)?|staging|development|local)\.env$", re.IGNORECASE),
@@ -65,10 +76,10 @@ TRACKED_FORBIDDEN_PATH_PATTERNS = (
     re.compile(r"^pre-clean/"),
     re.compile(r"(^|/)(?:secrets\.toml|credentials(?:\.[^/]*)?|private[-_]?key(?:\.[^/]*)?)$", re.IGNORECASE),
     re.compile(r"\.(?:pem|key|p12|pfx)$", re.IGNORECASE),
-    re.compile(r"\.(olm|sqlite3|db|db-wal|db-shm)$", re.IGNORECASE),
 )
 
 UNTRACKED_FORBIDDEN_PATH_PATTERNS = (
+    *LOCAL_FILE_PATTERNS,
     re.compile(r"(^|/)\.(agents|codacy|codegraph|codex|kilo|serena)/"),
     re.compile(r"(^|/)\.example/"),
     re.compile(r"^archive/local/"),
@@ -80,7 +91,6 @@ UNTRACKED_FORBIDDEN_PATH_PATTERNS = (
     re.compile(r"(^|/)(?:secrets\.toml|credentials(?:\.[^/]*)?|private[-_]?key(?:\.[^/]*)?)$", re.IGNORECASE),
     re.compile(r"\.(?:pem|key|p12|pfx)$", re.IGNORECASE),
     re.compile(r"(^|/)data/(vector-index|email_metadata\.db)"),
-    re.compile(r"\.(olm|sqlite3|db|db-wal|db-shm)$", re.IGNORECASE),
     re.compile(
         rf"(^|/)({_term_union((_term('an', 'walt'), 'handoff', 'forensic', _term('nach', 'zug')))})[^/]*",
         re.IGNORECASE,

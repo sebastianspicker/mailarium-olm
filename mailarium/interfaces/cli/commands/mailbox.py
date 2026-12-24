@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,34 @@ def run(args: argparse.Namespace, dependencies: CliDependencies) -> None:
         print(f"Remote mailbox operation failed: {type(exc).__name__}", file=sys.stderr)
         raise SystemExit(1) from exc
     _emit(result, as_json=bool(getattr(args, "json", False)))
+    if args.mailbox_action == "sync":
+        _report_unavailable(result)
+    failed = _failed_folders(result) if args.mailbox_action == "sync" else {}
+    if failed:
+        listed = ", ".join(f"{folder} ({code})" for folder, code in failed.items())
+        print(f"Some folders could not be synchronized: {listed}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _failed_folders(result: Any) -> dict[str, str]:
+    folders = result.get("folders", {}) if isinstance(result, dict) else {}
+    return {
+        folder: str(totals.get("error") or totals["postponed_error"])
+        for folder, totals in folders.items()
+        if "error" in totals or "postponed_error" in totals
+    }
+
+
+def _report_unavailable(result: Any) -> None:
+    """Name the items Exchange could not deliver; they are not in the archive and are not requested again."""
+    folders = result.get("folders", {}) if isinstance(result, dict) else {}
+    skipped = [
+        f"{item['item_id']} in {folder} ({item['code']})"
+        for folder, totals in folders.items()
+        for item in totals.get("unavailable", ())
+    ]
+    if skipped:
+        print(f"Exchange could not deliver {len(skipped)} item(s): {', '.join(skipped)}", file=sys.stderr)
 
 
 def _run(args: argparse.Namespace, service: Any) -> Any:
@@ -43,13 +72,13 @@ def _run(args: argparse.Namespace, service: Any) -> Any:
         )
     if action == "approve":
         proposal = service.proposal(args.proposal_id)
-        _confirm_approval(proposal)
+        _confirm_approval(proposal, service.describe_proposal(args.proposal_id))
         return service.approve(args.proposal_id)
     if action == "reject":
         _require_interactive_terminal("Rejection")
         return service.reject(args.proposal_id, reason=args.reason)
     if action == "resolve":
-        _confirm_resolution(service.proposal(args.proposal_id), args.outcome)
+        _confirm_resolution(service.expire_stale_claim(args.proposal_id), args.outcome)
         return service.resolve(args.proposal_id, executed=args.outcome == "executed", note=args.note)
     if action == "execute":
         return service.execute(args.proposal_id)
@@ -110,11 +139,20 @@ def _accounts(args: argparse.Namespace, service: Any) -> Any:
     raise ValueError(f"Unknown accounts action: {action}")
 
 
-def _confirm_approval(proposal: dict[str, Any]) -> None:
-    """Show the immutable intent and require a proposal-bound TTY response."""
+def _readable(value: Any, *, indent: int | None = 2) -> str:
+    """Render mail text legibly while keeping control and direction characters visible as escapes."""
+    text = json.dumps(value, indent=indent, sort_keys=True, default=str, ensure_ascii=False)
+    return "".join(ch if ch.isprintable() or ch == "\n" else f"\\u{ord(ch):04x}" for ch in text)
+
+
+def _confirm_approval(proposal: dict[str, Any], summary: dict[str, Any]) -> None:
+    """Show the affected message and the immutable intent, and require a proposal-bound TTY response."""
     _require_interactive_terminal("Approval")
+    for label, value in summary.items():
+        # Always quoted, and without runs of spaces: padding could otherwise wrap into a line that looks like ours.
+        print(f"{label}: {re.sub(' {2,}', ' ', _readable(value, indent=None))}")
     print("Immutable mailbox action intent:")
-    print(json.dumps(proposal, indent=2, sort_keys=True, default=str))
+    print(_readable(proposal))
     suffix = str(proposal["proposal_id"])[-8:]
     confirmation = input(f"Type proposal ID suffix {suffix} to approve: ").strip()
     if confirmation != suffix:
@@ -127,7 +165,7 @@ def _confirm_resolution(proposal: dict[str, Any], outcome: str) -> None:
     if proposal.get("state") != "uncertain":
         raise RuntimeError(f"only uncertain proposals can be resolved (state: {proposal.get('state')})")
     print("Uncertain mailbox action intent:")
-    print(json.dumps(proposal, indent=2, sort_keys=True, default=str))
+    print(_readable(proposal))
     suffix = str(proposal["proposal_id"])[-8:]
     confirmation = input(f"You checked the mailbox and the action was {outcome}. Type proposal ID suffix {suffix}: ").strip()
     if confirmation != suffix:

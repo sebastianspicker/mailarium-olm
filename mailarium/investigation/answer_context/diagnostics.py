@@ -20,6 +20,7 @@ def _lane_diagnostic(item: dict[str, Any]) -> dict[str, Any]:
         "scan_id": _text(item.get("scan_id")),
         "excluded_count": int(item.get("excluded_count") or 0),
         "search_top_k": int(item.get("search_top_k") or 0),
+        "segment_search_error": bool(item.get("segment_search_error")),
         "new_key_count": int(item.get("new_key_count") or 0),
         "expansion_terms": _nonblank_strings(item.get("expansion_terms")),
         "recovered_expansion_terms": _nonblank_strings(item.get("recovered_expansion_terms")),
@@ -72,6 +73,8 @@ def _retrieval_diagnostics(
         payload["fusion"] = fusion
     context = as_dict(retrieval_context)
     _attach_query_diagnostics(payload, context, debug)
+    if any(item.get("results_may_be_incomplete") for item in lane_diagnostics or [debug]):
+        payload["results_may_be_incomplete"] = True
     if lane_diagnostics:
         payload["query_lane_count"] = len(lane_diagnostics)
         payload["query_lanes"] = [_lane_diagnostic(item) for item in lane_diagnostics if isinstance(item, dict)]
@@ -97,7 +100,14 @@ def _public_retrieval_diagnostics(retrieval_diagnostics: dict[str, Any], *, comp
     fusion = as_dict(retrieval_diagnostics.get("fusion"))
     if fusion and not compact_search:
         payload["fusion"] = fusion
-    keys = ("query_lane_count", "query_lanes", "original_query", "executed_query", "query_expansion_suffix")
+    keys = (
+        "query_lane_count",
+        "query_lanes",
+        "original_query",
+        "executed_query",
+        "query_expansion_suffix",
+        "results_may_be_incomplete",
+    )
     _copy_if_truthy(retrieval_diagnostics, payload, keys)
     if not compact_search:
         _copy_if_truthy(retrieval_diagnostics, payload, ("expand_query_requested", "use_rerank", "fetch_size", "query_changed"))

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping
 from datetime import datetime
 from html import unescape
+from pathlib import Path
 from typing import Any
 
 from mailarium.model.html_text import looks_like_html
@@ -104,6 +106,24 @@ def format_file_size(size_bytes: int | None) -> str:
     return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
+# Zero-width joiners shape emoji and some scripts, so they are escaped only next to an ASCII character or an edge.
+_INVISIBLE_JOINER_RE = re.compile(r"(?:(?<![^\x00-\x7f])[\u200c\u200d]|[\u200c\u200d](?![^\x00-\x7f]))")
+
+
+def visible_controls(text: str | None) -> str:
+    """Show direction overrides and other invisible control characters of a header field as ``[U+202E]``."""
+
+    def escaped(character: str) -> str:
+        return f"[U+{ord(character):04X}]"
+
+    def show(character: str) -> str:
+        hidden = unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"} and character not in "\t\n\r\u200c\u200d"
+        return escaped(character) if hidden else character
+
+    joined = _INVISIBLE_JOINER_RE.sub(lambda match: escaped(match.group()), str(text or ""))
+    return "".join(show(character) for character in joined)
+
+
 # Regex to strip HTML tags (handles multi-line tags)
 _HTML_TAG_RE = re.compile(r"<[^>]+>", re.DOTALL)
 # Collapse runs of whitespace (but preserve paragraph breaks)
@@ -146,38 +166,55 @@ def strip_html_tags(text: str | None) -> str:
     return result.strip()
 
 
+def render_html_or_pdf(html: str, output_path: str, fmt: str) -> tuple[Path, bytes, dict[str, Any]]:
+    """Return the validated new path, the bytes to write there and the result to report, without writing anything.
+
+    If ``fmt`` is ``"pdf"`` but WeasyPrint is not installed or cannot load its
+    native libraries, falls back to HTML and includes a ``note`` key in the result.
+    """
+    output = validate_new_output_path(output_path)
+    if fmt.lower() != "pdf":
+        return output, html.encode("utf-8"), {"output_path": output_path, "format": fmt}
+    try:
+        from weasyprint import HTML as WeasyprintHTML
+    except (ImportError, OSError) as error:
+        missing = isinstance(error, ImportError)
+        problem = "is not installed" if missing else "cannot load its native libraries"
+        fallback_output_path = str(output.with_suffix(".html"))
+        try:
+            output = validate_new_output_path(fallback_output_path)
+        except PathPolicyError as exc:
+            raise PathPolicyError(f"PDF export needs WeasyPrint, which {problem}, so it falls back to HTML. {exc}") from exc
+        note = (
+            "weasyprint not installed; saved as HTML. Install with: pip install weasyprint"
+            if missing
+            else f"weasyprint cannot load its native libraries; saved as HTML. {error}"
+        )
+        return output, html.encode("utf-8"), {"output_path": fallback_output_path, "format": "html", "note": note}
+    return output, WeasyprintHTML(string=html).write_pdf(), {"output_path": output_path, "format": "pdf"}
+
+
 def write_html_or_pdf(html: str, output_path: str, fmt: str) -> dict[str, Any]:
     """Write HTML content to disk as HTML or PDF.
 
-    If ``fmt`` is ``"pdf"`` but WeasyPrint is not installed, falls back to
-    HTML and includes a ``note`` key in the result.
-
     Returns:
-        ``{"output_path": str, "format": str}`` (plus optional ``"note"``).
+        ``{"output_path": str, "format": str}`` (plus optional ``"note"`` when a PDF fell back to HTML).
     """
-    output = validate_new_output_path(output_path)
+    output, data, result = render_html_or_pdf(html, output_path, fmt)
+    write_new_file(output, data)
+    return result
+
+
+def write_new_file(output: Path, data: bytes) -> None:
+    """Create a file with its parent directories; an existing file is never overwritten.
+
+    When writing fails, the unfinished file goes, so that nobody takes it for a complete one.
+    """
     output.parent.mkdir(parents=True, exist_ok=True)
-
-    if fmt.lower() == "pdf":
-        try:
-            from weasyprint import HTML as WeasyprintHTML
-
-            WeasyprintHTML(string=html).write_pdf(str(output))
-            return {"output_path": output_path, "format": "pdf"}
-        except ImportError:
-            fallback_output_path = str(output.with_suffix(".html"))
-            try:
-                output = validate_new_output_path(fallback_output_path)
-            except PathPolicyError as exc:
-                raise PathPolicyError(
-                    f"PDF export needs WeasyPrint, which is not installed, so it falls back to HTML. {exc}"
-                ) from exc
-            output.write_text(html, encoding="utf-8")
-            return {
-                "output_path": fallback_output_path,
-                "format": "html",
-                "note": "weasyprint not installed; saved as HTML. Install with: pip install weasyprint",
-            }
-
-    output.write_text(html, encoding="utf-8")
-    return {"output_path": output_path, "format": fmt}
+    stream = output.open("xb")  # fails if the file exists, so what is removed below was created here
+    try:
+        with stream:
+            stream.write(data)
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise

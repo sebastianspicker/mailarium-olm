@@ -95,37 +95,15 @@ def _locator_score_adjustment(metadata: dict[str, Any]) -> float:
     return 0.006 if count == 1 else 0.0
 
 
-def _verification_score_adjustment(metadata: dict[str, Any], *, exact_wording: bool) -> float:
-    """Apply calibrated verification bonuses, with larger rewards for exact-wording evidence."""
-    status = _text(metadata.get("verification_status")).strip()
-    source = _text(metadata.get("body_render_source")).strip()
-    adjustment = 0.015 if status in {"retrieval_exact", "forensic_exact", "hybrid_verified_forensic", "segment_exact"} else 0.0
-    if status == "near_exact_verified":
-        adjustment = 0.008
-    if not exact_wording:
-        return adjustment
-    if status in {"forensic_exact", "segment_exact"}:
-        adjustment += 0.07
-    elif status in {"retrieval_exact", "hybrid_verified_forensic"}:
-        adjustment += 0.04
-    if source in {"forensic_body_text", "message_segments", "quoted_reply"}:
-        adjustment += 0.02
-    if status in {"thread_context", "attachment_reference", "mixed_source_reference"}:
-        adjustment -= 0.025
-    return adjustment
-
-
-def _result_competition_score(result: Any, *, exact_wording: bool = False) -> float:
+def _result_competition_score(result: Any) -> float:
     """Calculate a competition score for ranking results.
 
     Computes a modified score for a result that incorporates various quality
     signals beyond the base retrieval score. Adjusts based on calibration,
-    score kind, verification status, attachment presence, locator fields,
-    and whether exact wording was requested.
+    score kind, attachment presence, and locator fields.
 
     Args:
         result: The search result object.
-        exact_wording: Whether exact wording matching is requested.
 
     Returns:
         A float score that can be used for ranking results.
@@ -140,15 +118,10 @@ def _result_competition_score(result: Any, *, exact_wording: bool = False) -> fl
         score -= 0.02
     if score_kind == "segment_sql":
         score += 0.015
-    return (
-        score
-        + _attachment_score_adjustment(metadata)
-        + _locator_score_adjustment(metadata)
-        + _verification_score_adjustment(metadata, exact_wording=exact_wording)
-    )
+    return score + _attachment_score_adjustment(metadata) + _locator_score_adjustment(metadata)
 
 
-def _result_competition_key(result: Any, *, exact_wording: bool = False) -> tuple[float, float, str]:
+def _result_competition_key(result: Any) -> tuple[float, float, str]:
     """Generate a competition key for sorting results.
 
     Creates a tuple key that can be used to sort results, incorporating
@@ -156,14 +129,13 @@ def _result_competition_key(result: Any, *, exact_wording: bool = False) -> tupl
 
     Args:
         result: The search result object.
-        exact_wording: Whether exact wording matching is requested.
 
     Returns:
         A tuple of (competition_score, original_score, identifier) for sorting.
     """
     metadata = as_dict(result.metadata)
     return (
-        _result_competition_score(result, exact_wording=exact_wording),
+        _result_competition_score(result),
         float(getattr(result, "score", 0.0) or 0.0),
         str(getattr(result, "chunk_id", "") or metadata.get("uid") or ""),
     )
@@ -174,7 +146,6 @@ def _remember_best_result(
     *,
     key: str,
     result: Any,
-    exact_wording: bool,
 ) -> None:
     """Store the best result for a given key in the combined results dict.
 
@@ -185,11 +156,7 @@ def _remember_best_result(
         combined: The dictionary storing combined results.
         key: The key for this result.
         result: The result to potentially store.
-        exact_wording: Whether exact wording is requested.
     """
     existing = combined.get(key)
-    if existing is None or _result_competition_key(result, exact_wording=exact_wording) > _result_competition_key(
-        existing,
-        exact_wording=exact_wording,
-    ):
+    if existing is None or _result_competition_key(result) > _result_competition_key(existing):
         combined[key] = result

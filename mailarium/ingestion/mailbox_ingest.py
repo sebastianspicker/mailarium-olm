@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -17,14 +17,17 @@ from mailarium.model.attachment_identity import (
     ATTACHMENT_TEXT_NORMALIZATION_VERSION,
     attachment_chunk_token,
     ensure_attachment_identity,
+    folded_file_name,
     normalize_attachment_search_text,
 )
+from mailarium.model.body_boundaries import starts_quoted_history
 from mailarium.model.conversation_segments import extract_segments
 from mailarium.model.mailbox_models import MailboxMessageRecord
 from mailarium.model.rfc2822 import normalize_date
 
 from .attachments.extract import classify_text_extraction_state, extract_text_with_reason
 from .chunker import _chunk_forensic_email_surface, chunk_attachment, chunk_email
+from .export_preview import is_export_preview
 
 if TYPE_CHECKING:
     import sqlite3
@@ -104,10 +107,28 @@ def _fingerprint_matches(record: MailboxMessageRecord, existing: sqlite3.Row, db
     if not content_matches:
         stored_body = str(existing["body_text"] or "")
         # EWS and OLM render the same body with different line breaks; compare whitespace-normalized text.
-        content_matches = " ".join(stored_body.split()) == " ".join((record.body_text or "").split()) or _is_export_preview(
-            stored_body, record.body_text
+        content_matches = (
+            " ".join(stored_body.split()) == " ".join((record.body_text or "").split())
+            or is_export_preview(stored_body, record.body_text)
+            or _is_authored_part(stored_body, record)
         )
     return bool(sender_matches and date_matches and content_matches)
+
+
+_AUTHORED_PART_MIN_CHARS = 20
+
+
+def _is_authored_part(stored_body: str, record: MailboxMessageRecord) -> bool:
+    """Match a stored body without its quoted history against the complete remote text of the same message.
+
+    Anything the remote text adds must be quoted history; added sentences make it a different message.
+    """
+    stored = stored_body.split()
+    remote = list(re.finditer(r"\S+", record.body_text))
+    if stored and len(" ".join(stored)) >= _AUTHORED_PART_MIN_CHARS and [word[0] for word in remote[: len(stored)]] == stored:
+        added = record.body_text[remote[len(stored) - 1].end() :]
+        return not added.strip() or starts_quoted_history(added)
+    return stored == mailbox_record_to_email(record, "").clean_body.split()
 
 
 def fills_export_preview(record: MailboxMessageRecord, db: ArchiveDatabase) -> bool:
@@ -119,7 +140,7 @@ def fills_export_preview(record: MailboxMessageRecord, db: ArchiveDatabase) -> b
     return (
         existing is not None
         and not any(existing[column] for column in ("body_html", "raw_body_text", "raw_body_html"))
-        and _is_export_preview(str(existing["body_text"] or ""), record.body_text)
+        and is_export_preview(str(existing["body_text"] or ""), record.body_text)
         and _fingerprint_matches(record, existing, db)
     )
 
@@ -147,28 +168,10 @@ def _same_utc_instant(left: str, right: str) -> bool:
     return abs((a - b).total_seconds()) <= _DATE_TOLERANCE_SECONDS
 
 
-_EXPORT_PREVIEW_MAX_CHARS = 300
-_PREVIEW_PROBE_CHARS = 120
-
-
-def _is_export_preview(stored_body: str, remote_body: str | None) -> bool:
-    """Accept a stored body that is only Outlook's ~256-char export preview of the remote message.
-
-    OLM exports keep just this preview for items Outlook never downloaded; the full EWS body must
-    begin with it (whitespace-normalized) so the remote copy fills the record instead of duplicating it.
-    """
-    preview = " ".join(stored_body.split()).rstrip(" .…")
-    full = " ".join((remote_body or "").split())
-    if not preview or len(preview) > _EXPORT_PREVIEW_MAX_CHARS or len(full) <= len(preview):
-        return False
-    probe = preview[:_PREVIEW_PROBE_CHARS]
-    return len(probe) >= 20 and full.startswith(probe)
-
-
 def mailbox_record_to_email(record: MailboxMessageRecord, canonical_uid: str) -> ParsedMessage:
     """Project an EWS record into the archive's exercised email model."""
     attachments = _attachment_projection(record)
-    forensic_body = render_forensic_text(record.body_text, record.body_html, "ews")
+    forensic_body = render_forensic_text(record.body_text, record.body_html, "")
     email = ParsedMessage(
         message_id=record.internet_message_id,
         subject=record.subject,
@@ -188,7 +191,7 @@ def mailbox_record_to_email(record: MailboxMessageRecord, canonical_uid: str) ->
         has_attachments=bool(attachments),
         attachment_names=[str(value.get("name") or "") for value in attachments if value.get("name")],
         attachments=attachments,
-        attachment_contents=list(record.attachment_contents),
+        attachment_contents=_named_contents(record),
         conversation_id=record.conversation_id,
         in_reply_to=record.in_reply_to,
         priority={"Low": -1, "Normal": 0, "High": 1}.get(record.importance, 0),
@@ -198,7 +201,7 @@ def mailbox_record_to_email(record: MailboxMessageRecord, canonical_uid: str) ->
         recipient_identity_source="ews",
         canonical_uid_override=canonical_uid,
     )
-    email.segments = extract_segments(record.body_text, record.body_html, "ews")
+    email.segments = extract_segments(record.body_text, record.body_html, "")
     return email
 
 
@@ -208,6 +211,7 @@ class _PreparedProjection:
     source: MailboxMessageRecord | None
     result: MailboxIngestResult
     finalize: bool = False
+    keep_body: bool = False
 
 
 def persist_mailbox_record(
@@ -286,6 +290,7 @@ def _index_prepared_projection(prepared: _PreparedProjection, embedder: Any) -> 
         prepared.result.canonical_email_uid,
         inserted=prepared.result.inserted,
         changed=prepared.result.content_changed or prepared.result.metadata_changed,
+        keep_body=prepared.keep_body,
     )
     return replace(prepared.result, indexed_chunks=indexed)
 
@@ -316,8 +321,12 @@ def _prepare_record_projection(
         if batch
         else bool(db.messages.insert_email(email))
     )
-    content_changed = existing is not None and (
-        content_hash != existing["content_sha256"] or _body_evidence_changed(email, existing)
+    # An empty remote body (image-only, encrypted, stripped) says nothing about the text already archived.
+    keep_body = existing is not None and content_hash is None and bool(existing["has_body"])
+    content_changed = (
+        existing is not None
+        and not keep_body
+        and (content_hash != existing["content_sha256"] or _body_evidence_changed(email, existing))
     )
     projection_hash = _projection_hash(
         record,
@@ -327,7 +336,7 @@ def _prepare_record_projection(
     previous_metadata = json.loads(source_row["metadata_json"]) if source_row is not None else {}
     metadata_changed = existing is not None and previous_metadata.get("projection_hash") != projection_hash
     if content_changed or metadata_changed:
-        db.messages.refresh_mailbox_message(email, content_hash, commit=not batch)
+        db.messages.refresh_mailbox_message(email, content_hash, keep_body=keep_body, commit=not batch)
 
     metadata = dict(record.metadata)
     metadata["possible_duplicate"] = possible_duplicate
@@ -363,6 +372,7 @@ def _prepare_record_projection(
             metadata_changed=metadata_changed,
         ),
         needs_finalization,
+        keep_body,
     )
 
 
@@ -396,6 +406,8 @@ def _prepare_mailbox_projection(
         canonical_preexisting=canonical_preexisting,
     )
     email.source_folders = list(source_folders)
+    if existing is not None and existing["date"] and _same_utc_instant(email.date, existing["date"]):
+        email.date = str(existing["date"])
     if existing is not None and canonical_preexisting:
         email.folder = str(existing["folder"] or email.folder)
     elif source_folders:
@@ -406,7 +418,7 @@ def _prepare_mailbox_projection(
 def _existing_canonical_email(db: ArchiveDatabase, canonical_uid: str, email: ParsedMessage) -> sqlite3.Row | None:
     existing = db.queries.email_projection_state(canonical_uid)
     if existing is not None:
-        _preserve_existing_attachment_metadata(email, db)
+        _preserve_existing_attachment_metadata(email, db, keep_unmatched=str(existing["raw_source"] or "") != "ews")
     return existing
 
 
@@ -440,6 +452,7 @@ def _index_mailbox_projection(
     *,
     inserted: bool,
     changed: bool,
+    keep_body: bool = False,
 ) -> int:
     if embedder is None or not (inserted or changed):
         return 0
@@ -452,8 +465,15 @@ def _index_mailbox_projection(
         canonical_uid,
         {chunk.chunk_id for chunk in chunks},
         preserved_attachment_prefixes=preserved_attachment_prefixes,
+        keep_body=keep_body,
     )
     return indexed
+
+
+def _named_contents(record: MailboxMessageRecord) -> list[tuple[str, bytes]]:
+    """Translate content keyed by remote attachment id back to attachment names."""
+    names = {str(value.get("remote_attachment_id") or ""): str(value.get("name") or "attachment") for value in record.attachments}
+    return [(names.get(key, key) if key else key, content) for key, content in record.attachment_contents]
 
 
 def _attachment_projection(record: MailboxMessageRecord) -> list[dict[str, Any]]:
@@ -463,7 +483,7 @@ def _attachment_projection(record: MailboxMessageRecord) -> list[dict[str, Any]]
     for raw in record.attachments:
         attachment = dict(raw)
         name = str(attachment.get("name") or "attachment")
-        content = _take_attachment_content(remaining, name)
+        content = _take_attachment_content(remaining, str(attachment.get("remote_attachment_id") or ""), name)
         local_identity = {key: value for key, value in attachment.items() if key not in {"attachment_id", "remote_attachment_id"}}
         attachment_id, _metadata_sha = ensure_attachment_identity(local_identity)
         _content_identity, content_sha256 = ensure_attachment_identity(
@@ -503,6 +523,7 @@ def _attachment_projection(record: MailboxMessageRecord) -> list[dict[str, Any]]
     return projected
 
 
+_ATTACHMENT_OUTCOME_FIELDS = ("extraction_state", "evidence_strength", "failure_reason")
 _PRESERVED_ATTACHMENT_FIELDS = (
     "attachment_id",
     "content_sha256",
@@ -527,26 +548,43 @@ _PRESERVED_ATTACHMENT_FIELDS = (
 def _attachment_reconciliation_key(attachment: dict[str, Any]) -> tuple[str, str, int, bool]:
     """Match an EWS metadata row to an existing canonical attachment."""
     return (
-        str(attachment.get("name") or "").casefold(),
+        folded_file_name(attachment.get("name")),
         str(attachment.get("mime_type") or "").casefold(),
         int(attachment.get("size") or 0),
         bool(attachment.get("is_inline")),
     )
 
 
-def _preserve_existing_attachment_metadata(email: ParsedMessage, db: ArchiveDatabase) -> None:
-    """Keep richer canonical attachment identities when EWS supplies metadata only."""
-    existing_by_key: dict[tuple[str, str, int, bool], list[dict[str, Any]]] = defaultdict(list)
-    for existing in db.attachments.attachments_for_email(email.uid):
-        existing_by_key[_attachment_reconciliation_key(existing)].append(existing)
+def _preserve_existing_attachment_metadata(email: ParsedMessage, db: ArchiveDatabase, *, keep_unmatched: bool) -> None:
+    """Keep richer canonical attachment identities when EWS supplies metadata only.
+
+    EWS and OLM report different sizes and types for the same file, so leftovers with one name pair up in order when
+    both sides have equally many. ``keep_unmatched`` retains files of an imported message that the mailbox lost since.
+    """
+    archived = list(db.attachments.attachments_for_email(email.uid))
+    unmatched: list[dict[str, Any]] = []
     for attachment in email.attachments:
-        candidates = existing_by_key.get(_attachment_reconciliation_key(attachment), [])
+        key = _attachment_reconciliation_key(attachment)
+        candidates = [value for value in archived if _attachment_reconciliation_key(value) == key]
         if not candidates:
+            unmatched.append(attachment)
             continue
-        _preserve_attachment_metadata(attachment, candidates)
+        archived.remove(_preserve_attachment_metadata(attachment, candidates))
+    for name in {_attachment_reconciliation_key(attachment)[0] for attachment in unmatched}:
+        remote = [value for value in unmatched if _attachment_reconciliation_key(value)[0] == name]
+        local = [value for value in archived if _attachment_reconciliation_key(value)[0] == name]
+        if len(remote) != len(local):
+            continue
+        for attachment, previous in zip(remote, local, strict=True):
+            archived.remove(_preserve_attachment_metadata(attachment, [previous]))
+            if attachment.get("content_sha256") == previous.get("content_sha256"):
+                attachment["size"] = previous["size"]  # hash and text describe the archived bytes
+    if keep_unmatched:
+        email.attachments.extend(archived)
 
 
-def _preserve_attachment_metadata(attachment: dict[str, Any], candidates: list[dict[str, Any]]) -> None:
+def _preserve_attachment_metadata(attachment: dict[str, Any], candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Copy stored results onto *attachment* and return the archived row it stands for."""
     content_sha256 = str(attachment.get("content_sha256") or "")
     if content_sha256:
         matching = next(
@@ -555,20 +593,37 @@ def _preserve_attachment_metadata(attachment: dict[str, Any], candidates: list[d
         )
         if matching is not None and matching.get("attachment_id"):
             attachment["attachment_id"] = matching["attachment_id"]
-        return
-    previous = candidates.pop(0)
+        return matching or candidates[0]
+    previous = candidates[0]
+    outcome = {field: attachment.get(field) for field in _ATTACHMENT_OUTCOME_FIELDS}
     for field in _PRESERVED_ATTACHMENT_FIELDS:
         value = previous.get(field)
         if value not in (None, "", [], {}):
             attachment[field] = value
+    if previous.get("extracted_text"):
+        attachment["failure_reason"] = previous.get("failure_reason") or ""
+    elif _replaces_failure(outcome["failure_reason"], previous.get("failure_reason")):
+        attachment.update(outcome)
+    return previous
+
+
+def _replaces_failure(new: Any, previous: Any) -> bool:
+    """Return whether this sync's reason for a missing content is the current one.
+
+    A file missing from the export keeps that reason, by which its recovery finds it, unless a later sync will load it.
+    """
+    return bool(new) and (previous != "attachment_payload_unresolved" or new == "attachment_content_exceeds_sync_budget")
 
 
 def _take_attachment_content(
     remaining: list[tuple[str, bytes]],
+    remote_id: str,
     name: str,
 ) -> bytes | None:
+    """Take the content stored under the remote id; adapters without ids use the attachment name."""
+    key = remote_id or name
     for index, (candidate, content) in enumerate(remaining):
-        if candidate == name:
+        if candidate == key:
             remaining.pop(index)
             return content
     return None
@@ -616,7 +671,8 @@ def _mailbox_chunks(email: ParsedMessage) -> tuple[list[Any], set[str]]:
     email_dict["source_folders"] = list(email.source_folders)
     chunks = list(chunk_email(email_dict))
     chunks.extend(_chunk_forensic_email_surface(email_dict))
-    preserved_prefixes: set[str] = set()
+    # Image vectors come from the file itself, which a mailbox sync does not embed again.
+    preserved_prefixes: set[str] = {f"{email.uid}__img_"} if email.attachments else set()
     parent_metadata = {
         "uid": email.uid,
         "subject": email.subject,
@@ -664,7 +720,7 @@ def _projection_hash(
     source_folders: tuple[str, ...],
 ) -> str:
     """Hash canonical fields that affect relational or vector retrieval metadata."""
-    attachment_content = [(name, hashlib.sha256(content).hexdigest()) for name, content in record.attachment_contents]
+    attachment_content = [(name, hashlib.sha256(content).hexdigest()) for name, content in _named_contents(record)]
     payload = {
         "subject": record.subject,
         "received_at": record.received_at,
@@ -698,6 +754,7 @@ def _delete_obsolete_chunks(
     retained_ids: set[str],
     *,
     preserved_attachment_prefixes: set[str] | None = None,
+    keep_body: bool = False,
 ) -> None:
     """Remove stale derived rows after a changed message produces fewer chunks."""
     existing_ids = embedder.get_ids_for_uids([uid])
@@ -708,6 +765,7 @@ def _delete_obsolete_chunks(
         if chunk_id.startswith(f"{uid}__")
         and chunk_id not in retained_ids
         and not any(chunk_id.startswith(prefix) for prefix in prefixes)
+        and not (keep_body and not chunk_id.startswith((f"{uid}__att_", f"{uid}__img_")))
     )
     if not obsolete:
         return

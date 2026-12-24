@@ -39,7 +39,7 @@ _EVENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "escalation",
-        re.compile(r"(?i)\b(escalat|eskalation|compliance|rechtlich|legal team|vorstand|geschaeftsfuehrung|geschäftsführung)\b"),
+        re.compile(r"(?i)\b(escalat\w*|eskal\w*|compliance|rechtlich|legal team|vorstand|geschaeftsfuehrung|geschäftsführung)\b"),
     ),
     (
         "meeting_change",
@@ -62,6 +62,9 @@ _EVENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)\b(comparator|vergleichsperson|ungleichbehandlung|gleichbehandlung|agg|peer treatment)\b"),
     ),
 )
+
+
+_NEGATION_BEFORE = re.compile(r"(?i)\b(nicht|not|kein\w{0,2})\s+((yet|been)\s+)*$")
 
 
 @dataclass(frozen=True)
@@ -231,7 +234,9 @@ def _event_rows_from_candidate(
     for event_kind, pattern in _EVENT_RULES:
         for match in pattern.finditer(text):
             trigger_text = clean_text(match.group(0))
-            if not trigger_text:
+            if not trigger_text or (
+                event_kind == "approval" and _NEGATION_BEFORE.search(text, max(0, match.start() - 40), match.start())
+            ):
                 continue
             char_start = int(match.start())
             char_end = int(match.end())

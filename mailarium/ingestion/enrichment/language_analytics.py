@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from mailarium.model.data_shapes import compact as _normalized_text
+from mailarium.model.html_text import looks_like_html
 
 from .language_detector import detect_language_details
 from .sentiment_analyzer import analyze as analyze_sentiment
@@ -234,6 +235,8 @@ def _best_entity_text(
         raw_body_text: The raw body text.
         attachment_text: Text extracted from attachments.
 
+    The raw body only counts when it is plain text and there is no forensic or normalized body.
+
     Returns:
         A tuple of (combined_text, source_tags) where:
         - combined_text: Newline-joined text from all valid, unique sources.
@@ -243,6 +246,9 @@ def _best_entity_text(
     parts: list[str] = []
     source_tags: list[str] = []
     seen: set[str] = set()
+    has_body = bool(_normalized_text(forensic_body_text) or _normalized_text(normalized_body_text))
+    if has_body or looks_like_html(str(raw_body_text or "")):
+        raw_body_text = ""
     for source_name, raw_value in (
         ("subject", subject),
         ("forensic_body_text", forensic_body_text),

@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 from .quality import _is_weak_evidence_item
-from .text import _snippet
 
 """Budgeting and evidence-packing helpers for answer context responses."""
 
@@ -88,10 +87,11 @@ def _weakest_evidence_target(
     cited_candidate_uids: list[str],
 ) -> tuple[str, int] | None:
     """Return the weakest current evidence item for budget-driven removal."""
-    weakest: tuple[tuple[int, int, int, int, float, int], str, int] | None = None
+    weakest: tuple[tuple[int, int, int, int, int, float, int], str, int] | None = None
     for kind, items in (("body", candidates), ("attachment", attachment_candidates)):
         for index, item in enumerate(items):
-            candidate = (_packing_priority(item, cited_candidate_uids=cited_candidate_uids), kind, index)
+            priority = _packing_priority(item, cited_candidate_uids=cited_candidate_uids)
+            candidate = ((priority[1], *priority), kind, index)
             if weakest is None or candidate < weakest:
                 weakest = candidate
     if weakest is None:
@@ -139,27 +139,28 @@ def _compact_snippets_for_budget(
         key=lambda item: _packing_priority(item, cited_candidate_uids=cited_candidate_uids),
     )
     for item in ordered_items:
-        snippet = str(item.get("snippet") or "")
-        compacted = _snippet(
-            snippet,
-            max_chars=_snippet_budget_for_item(item, cited_candidate_uids=cited_candidate_uids, phase=phase),
-        )
-        if compacted != snippet:
-            item["snippet"] = compacted
-            provenance = item.get("provenance")
-            if isinstance(provenance, dict):
-                start = provenance.get("snippet_start")
-                end = provenance.get("snippet_end")
-                visible_chars = len(compacted[:-3]) if compacted.endswith("...") else len(compacted)
-                if isinstance(start, int):
-                    provenance["visible_excerpt_start"] = start
-                    provenance["visible_excerpt_end"] = start + visible_chars
-                elif isinstance(end, int):
-                    provenance["visible_excerpt_end"] = min(int(end), visible_chars)
-                provenance["anchored_snippet_end"] = end
-                provenance["visible_excerpt_compacted"] = True
-            changes += 1
+        max_chars = _snippet_budget_for_item(item, cited_candidate_uids=cited_candidate_uids, phase=phase)
+        changes += int(_cut_snippet(item, max_chars))
     return changes
+
+
+def _cut_snippet(item: dict[str, Any], max_chars: int) -> bool:
+    """Shorten a snippet to a verbatim prefix and move its offsets with it."""
+    snippet = str(item.get("snippet") or "")
+    if len(snippet) <= max_chars:
+        return False
+    compacted = snippet[:max_chars].rstrip()
+    item["snippet"] = compacted
+    item["snippet_truncated"] = True
+    provenance = item.get("provenance")
+    if isinstance(provenance, dict):
+        start = provenance.get("snippet_start")
+        if isinstance(start, int):
+            provenance.setdefault("anchored_snippet_end", provenance.get("snippet_end"))
+            provenance["snippet_end"] = provenance["visible_excerpt_end"] = start + len(compacted)
+            provenance["visible_excerpt_start"] = start
+        provenance["snippet_truncated"] = provenance["visible_excerpt_compacted"] = True
+    return True
 
 
 def _estimated_json_chars(payload: dict[str, Any]) -> int:
@@ -277,6 +278,19 @@ def _compact_attachment_field(candidate: dict[str, Any]) -> int:
     return 1
 
 
+_OPTIONAL_EVIDENCE_FIELDS = [
+    "conversation_context",
+    "follow_up",
+    "thread_graph",
+    "sender_name",
+    "conversation_id",
+    "match_reason",
+    "event_records",
+    "entity_occurrences",
+    "recipients_summary",
+]
+
+
 def _strip_optional_evidence_fields(
     candidates: list[dict[str, Any]],
     attachment_candidates: list[dict[str, Any]],
@@ -284,35 +298,39 @@ def _strip_optional_evidence_fields(
     """Remove optional heavy fields from evidence items and return count of changes."""
     changes = 0
     for item in [*candidates, *attachment_candidates]:
-        changes += _pop_fields(item, ["conversation_context", "follow_up", "thread_graph", "sender_name", "conversation_id"])
+        changes += _pop_fields(item, _OPTIONAL_EVIDENCE_FIELDS)
     for candidate in candidates:
-        changes += _pop_fields(
-            candidate,
-            ["body_render_mode", "body_render_source", "verification_status", "speaker_attribution"],
-        )
+        changes += _pop_fields(candidate, ["body_render_mode", "body_render_source", "speaker_attribution"])
     for attachment_candidate in attachment_candidates:
         changes += _compact_attachment_field(attachment_candidate)
     return changes
 
 
-"""Budget-constrained answer-context payload helpers."""
-
-
-def _trim_snippet_for_budget(text: Any, *, max_chars: int) -> str:
-    """Collapse and trim a snippet to a fixed character budget."""
-    return _snippet(str(text or ""), max_chars=max_chars)
+_CITATION_PROVENANCE_KEYS = (
+    "evidence_handle",
+    "uid",
+    "chunk_id",
+    "attachment_id",
+    "content_sha256",
+    "source_field",
+    "segment_ordinal",
+    "snippet_start",
+    "snippet_end",
+    "snippet_truncated",
+    "visible_excerpt_start",
+    "visible_excerpt_end",
+    "visible_excerpt_compacted",
+)
 
 
 def _trim_provenance_for_budget(provenance: Any) -> dict[str, Any]:
-    """Retain only fields required to cite a compacted excerpt."""
+    """Retain only fields required to cite and locate a shortened excerpt."""
     if not isinstance(provenance, dict):
         return {}
-    return {
-        "evidence_handle": provenance.get("evidence_handle"),
-        "visible_excerpt_start": provenance.get("visible_excerpt_start"),
-        "visible_excerpt_end": provenance.get("visible_excerpt_end"),
-        "visible_excerpt_compacted": provenance.get("visible_excerpt_compacted"),
-    }
+    return {key: provenance[key] for key in _CITATION_PROVENANCE_KEYS if key in provenance}
+
+
+_QUOTE_AND_PROOF_KEYS = ("verification_status", "quoted", "quoted_speaker", "segment_type", "segment_ordinal")
 
 
 def _trim_candidate_for_budget(item: Any) -> dict[str, Any]:
@@ -326,9 +344,13 @@ def _trim_candidate_for_budget(item: Any) -> dict[str, Any]:
         "sender_email": item.get("sender_email"),
         "date": item.get("date"),
         "score": item.get("score"),
-        "snippet": _trim_snippet_for_budget(item.get("snippet"), max_chars=120),
-        "provenance": _trim_provenance_for_budget(item.get("provenance")),
+        "snippet": item.get("snippet"),
+        "snippet_truncated": item.get("snippet_truncated"),
+        **{key: item[key] for key in _QUOTE_AND_PROOF_KEYS if key in item},
+        "provenance": dict(item.get("provenance") or {}),
     }
+    _cut_snippet(trimmed, 120)
+    trimmed["provenance"] = _trim_provenance_for_budget(trimmed["provenance"])
     attachment = item.get("attachment")
     if isinstance(attachment, dict):
         trimmed["attachment"] = {
@@ -339,4 +361,4 @@ def _trim_candidate_for_budget(item: Any) -> dict[str, Any]:
     return trimmed
 
 
-__all__ = ["_trim_candidate_for_budget", "_trim_provenance_for_budget", "_trim_snippet_for_budget"]
+__all__ = ["_cut_snippet", "_trim_candidate_for_budget", "_trim_provenance_for_budget"]

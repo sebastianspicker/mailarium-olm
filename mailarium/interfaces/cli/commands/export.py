@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
     from mailarium.interfaces.cli.dependencies import CliDependencies
+
+# Listings print this many characters of a UID, so a prefix of at least this length selects its email.
+_PRINTED_UID_LENGTH = 12
 
 
 def run(args: argparse.Namespace, dependencies: CliDependencies) -> None:
@@ -80,7 +84,8 @@ def run_export_thread(
             fmt=fmt,
         )
     else:
-        safe_id = conversation_id[:20].replace("/", "_")
+        # Exchange ids share long prefixes, so the name is taken from the whole id.
+        safe_id = hashlib.sha256(conversation_id.encode()).hexdigest()[:16]
         default_path = f"private/exports/thread_{safe_id}.{fmt}"
         result = exporter.export_thread_file(
             conversation_id,
@@ -98,10 +103,23 @@ def run_export_thread(
 
 def _thread_identifier(db: ArchiveDatabase, identifier: str) -> str:
     """Resolve an email uid to its conversation or inferred thread id; other identifiers pass through."""
+    if identifier and not db.queries.get_thread_emails(identifier):
+        identifier = resolve_email_uid(db, identifier)
     email = db.queries.get_email_full(identifier) if identifier else None
     if not email:
         return identifier
     return str(email.get("conversation_id") or email.get("inferred_thread_id") or identifier)
+
+
+def resolve_email_uid(db: ArchiveDatabase, identifier: str) -> str:
+    """Expand a unique UID prefix as printed by listings; other identifiers pass through."""
+    if len(identifier) < _PRINTED_UID_LENGTH or db.queries.get_email_full(identifier):
+        return identifier
+    matches = [uid for uid in db.queries.all_uids() if uid.startswith(identifier)]
+    if len(matches) > 1:
+        print(f"Error: {len(matches)} emails have a UID starting with {identifier}. Give more characters.")
+        sys.exit(1)
+    return matches[0] if matches else identifier
 
 
 def run_export_email(
@@ -120,6 +138,7 @@ def run_export_email(
     """
     from mailarium.investigation.email_exporter import EmailExporter
 
+    uid = resolve_email_uid(db, uid)
     exporter = EmailExporter(db)
     if not output_path:
         output_path = f"private/exports/email_{uid[:12]}.{fmt}"

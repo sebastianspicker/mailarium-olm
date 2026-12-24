@@ -32,12 +32,15 @@ The MCP `email_report` tool supports these archive-report modes:
 | Mode | Intended audience | Behavior |
 | --- | --- | --- |
 | `full_access` | Internal review | Terminal-safe sanitization only |
-| `contact_redacted` | Controlled external review | Redacts email addresses and phone-like values |
+| `contact_redacted` | Controlled external review | Redacts email addresses and phone-like values, which includes long plain numbers; dates, date ranges and year ranges stay |
 | `sensitive_redacted` | Restricted internal review | Also suppresses privileged/legal-strategy and medical-detail matches |
-| `strict_redaction` | Limited circulation | Also suppresses structured participant identity fields |
+| `strict_redaction` | Limited circulation | Also suppresses structured participant identity fields and extracted persons, email addresses, phone numbers, and mentions; organisations stay |
 
-Redacted reports include `privacy_guardrails` metadata and a
-`redaction_summary` with category counts.
+Every mode removes terminal escapes, bidirectional controls, and invisible
+characters that could hide text from a reader.
+
+Redacted reports state the privacy mode, its audience and how much was redacted
+per category.
 
 ## Redaction limits
 

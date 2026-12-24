@@ -42,15 +42,18 @@ _COMMON_PROVIDERS = frozenset(
 )
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]]+", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}")
 _PHONE_RE = re.compile(
-    r"(?:\+\d{1,3}[ \t.-]?)?"  # optional country code
+    r"(?<![\w+])(?<!\d[ .\-/])"  # not inside a word or a longer number such as an IBAN
+    r"(?=[+(0])(?!\(?\d{1,2}[./]\d{1,2}[./])"  # starts like a phone number, not like a date
+    r"(?:\(?\+\d{1,3}\)?[ \t.-]?(?:\(0\)[ \t.-]?)?)?"  # optional country code
     r"(?:\(?\d{2,5}\)?[ \t.-]?)?"  # optional area code
-    r"\d[\d \t.\-/]{5,16}\d",  # starts/ends with digit, capped length
+    r"\d[\d \t.\-/]{5,16}\d"  # starts/ends with digit, capped length
+    r"|(?<![\w+.\-/])(?:1[ .-])?\d{3}([.-])\d{3}\1\d{4}(?![\w-])",  # North American form without a leading "+" or "0"
 )
 _DATE_LIKE_RE = re.compile(r"^\d{1,4}[/\-\.]\d{1,2}[/\-\.]\d{1,4}$")
 _IP_LIKE_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
-_MENTION_RE = re.compile(r"@[a-zA-Z]\w{1,30}")
+_MENTION_RE = re.compile(r"(?<![\w.+'’-])@[a-zA-Z]\w{1,30}(?!\w|\.\w)")
 
 
 @dataclass

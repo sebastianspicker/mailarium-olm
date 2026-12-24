@@ -37,7 +37,7 @@
   to <strong>{{ date_latest }}</strong>. Evidence from <strong>{{ unique_sender_count }}</strong>
   sender(s). Most prevalent category: <strong>{{ dominant_category }}</strong>
   ({{ dominant_count }} items). <strong>{{ verified_count }}</strong> of {{ evidence_count }}
-  quotes verified against source emails.</p>
+  quotes are marked as verified against the subject or body text of their source emails.</p>
 
   {% if category_breakdown %}
   <h3>Category Breakdown</h3>
@@ -65,10 +65,10 @@
 </div>
 
 <!-- Verification Banner -->
-{% if all_verified %}
-<div class="verification-banner banner-ok">&#10003; All {{ evidence_count }} evidence quotes verified against source emails.</div>
+{% if all_verified and not outdated_count %}
+<div class="verification-banner banner-ok">&#10003; All {{ evidence_count }} evidence quotes are marked as verified against the subject or body text of their source emails.</div>
 {% else %}
-<div class="verification-banner banner-warn">&#9888; {{ verified_count }} of {{ evidence_count }} quotes verified - {{ unverified_count }} unverified.</div>
+<div class="verification-banner banner-warn">&#9888; {{ verified_count }} of {{ evidence_count }} quotes verified - {{ unverified_count }} unverified. {% if outdated_count %}The current check gives a different result for {{ outdated_count }} of them; see the note at each item and run the evidence verification again.{% endif %}</div>
 {% endif %}
 
 <!-- Scope Statement -->

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
@@ -146,6 +147,13 @@ def _persist_entity_occurrence(
             str(extraction_version or ""),
         ),
     )
+
+
+def _entity_search_result(row: sqlite3.Row) -> dict[str, Any]:
+    """Shape one email's search row; ``entity_text``/``entity_type`` name the first of its matched entities."""
+    result = dict(row)
+    matched = [{"entity_text": text, "entity_type": kind} for kind, text in sorted(json.loads(result.pop("matched")))]
+    return {**result, **matched[0], "matched_entities": matched}
 
 
 @archive_repository
@@ -312,28 +320,59 @@ class EntityRepository(ArchiveRepository):
         return result
 
     def email_uids_with_extractor(self, extractor_key: str, email_uids: list[str] | None = None) -> set[str]:
-        """Return messages holding entity mentions from *extractor_key*, optionally limited to *email_uids*."""
-        query = "SELECT DISTINCT email_uid FROM entity_mentions WHERE COALESCE(extractor_key, '') = ?"
-        params: list[str] = [str(extractor_key or "")]
+        """Return messages that *extractor_key* has processed, optionally limited to *email_uids*.
+
+        These hold mentions from it, or a mark that it found none.
+        """
+        limit, selected = "", []
         if email_uids is not None:
             selected = [str(uid) for uid in dict.fromkeys(email_uids) if str(uid or "")]
             if not selected:
                 return set()
-            query += f" AND email_uid IN ({_sql_in_placeholders(selected)})"  # nosec B608
-            params.extend(selected)
-        return {str(row["email_uid"]) for row in self.conn.execute(query, params).fetchall() if str(row["email_uid"] or "")}
+            limit = f" AND email_uid IN ({_sql_in_placeholders(selected)})"  # nosec B608
+        key = str(extractor_key or "")
+        rows = self.conn.execute(
+            f"SELECT email_uid FROM entity_mentions WHERE COALESCE(extractor_key, '') = ?{limit} "  # nosec B608
+            f"UNION SELECT email_uid FROM email_ingest_state WHERE entity_extractor_key = NULLIF(?, ''){limit}",
+            [key, *selected, key, *selected],
+        ).fetchall()
+        return {str(row["email_uid"]) for row in rows if str(row["email_uid"] or "")}
+
+    def mark_without_entities(self, email_uid: str, extractor_key: str) -> None:
+        """Record that *extractor_key* found nothing in a message, so that it is not analysed again; the caller commits."""
+        self.conn.execute(
+            "UPDATE email_ingest_state SET entity_extractor_key = ? WHERE email_uid = ?", (str(extractor_key or ""), email_uid)
+        )
 
     def delete_entity_mentions_for_email(self, email_uid: str, *, commit: bool = True) -> int:
-        """Delete entity mentions for one email and prune now-orphaned entities."""
+        """Delete one email's entity mentions and occurrences, then prune the entities this orphaned."""
         cur = self.conn.cursor()
+        entity_ids = [
+            row[0]
+            for row in cur.execute(
+                "SELECT entity_id FROM entity_mentions WHERE email_uid = ? "
+                "UNION SELECT entity_id FROM entity_occurrences WHERE email_uid = ?",
+                (email_uid, email_uid),
+            )
+        ]
+        cur.execute("DELETE FROM entity_occurrences WHERE email_uid = ?", (email_uid,))
         deleted = cur.execute("DELETE FROM entity_mentions WHERE email_uid = ?", (email_uid,)).rowcount
         cur.execute(
             """DELETE FROM entities
-               WHERE id NOT IN (SELECT DISTINCT entity_id FROM entity_mentions)"""
+               WHERE id IN (SELECT value FROM json_each(?))
+                 AND NOT EXISTS (SELECT 1 FROM entity_mentions m WHERE m.entity_id = entities.id)""",
+            (json.dumps(entity_ids),),
         )
         if commit:
             self.conn.commit()
         return deleted
+
+    def stored_segments_for_email(self, email_uid: str) -> list[dict[str, Any]]:
+        """Return one email's stored segments, the surfaces its entity occurrences are located in."""
+        rows = self.conn.execute(
+            "SELECT ordinal, segment_type, text FROM message_segments WHERE email_uid = ? ORDER BY ordinal", (email_uid,)
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def entity_reextraction_candidates(
         self, *, force: bool = False, after_uid: str = "", limit: int = 500
@@ -365,31 +404,23 @@ class EntityRepository(ArchiveRepository):
         return [dict(row) for row in self.conn.execute(query, (after_uid, limit)).fetchall()]
 
     def search_by_entity(self, entity_text: str, entity_type: str | None = None, limit: int = 20) -> list[dict]:
-        """Find emails mentioning an entity (LIKE match)."""
-        escaped = f"%{_escape_like(entity_text.lower())}%"
+        """Find emails mentioning an entity (LIKE match), one row per email with all its matched entities."""
+        params: list[object] = [f"%{_escape_like(entity_text.lower())}%"]
+        type_filter = ""
         if entity_type:
-            rows = self.conn.execute(
-                """SELECT e.uid, e.subject, e.sender_email, e.date, e.folder,
-                          ent.entity_text, ent.entity_type
-                   FROM entity_mentions em
-                   JOIN entities ent ON em.entity_id = ent.id
-                   JOIN emails e ON em.email_uid = e.uid
-                   WHERE ent.normalized_form LIKE ? ESCAPE '\\' AND ent.entity_type = ?
-                   ORDER BY e.date DESC LIMIT ?""",
-                (escaped, entity_type, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """SELECT e.uid, e.subject, e.sender_email, e.date, e.folder,
-                          ent.entity_text, ent.entity_type
-                   FROM entity_mentions em
-                   JOIN entities ent ON em.entity_id = ent.id
-                   JOIN emails e ON em.email_uid = e.uid
-                   WHERE ent.normalized_form LIKE ? ESCAPE '\\'
-                   ORDER BY e.date DESC LIMIT ?""",
-                (escaped, limit),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            type_filter = " AND ent.entity_type = ?"
+            params.append(entity_type)
+        rows = self.conn.execute(
+            """SELECT e.uid, e.subject, e.sender_email, e.date, e.folder,
+                      json_group_array(json_array(ent.entity_type, ent.entity_text)) AS matched
+               FROM entity_mentions em
+               JOIN entities ent ON em.entity_id = ent.id
+               JOIN emails e ON em.email_uid = e.uid
+               WHERE ent.normalized_form LIKE ? ESCAPE '\\'"""
+            f"{type_filter} GROUP BY e.uid ORDER BY e.date DESC LIMIT ?",  # nosec B608
+            (*params, limit),
+        ).fetchall()
+        return [_entity_search_result(row) for row in rows]
 
     def top_entities(self, entity_type: str | None = None, limit: int = 20) -> list[dict]:
         """Most frequently mentioned entities."""
@@ -442,7 +473,7 @@ class EntityRepository(ArchiveRepository):
             date_expr = "substr(e.date, 1, 7)"
 
         query = (
-            f"SELECT {date_expr} AS period, COUNT(*) AS count"  # nosec B608
+            f"SELECT {date_expr} AS period, COUNT(DISTINCT em.email_uid) AS count"  # nosec B608
             f" FROM entity_mentions em"  # nosec B608
             f" JOIN entities ent ON em.entity_id = ent.id"  # nosec B608
             f" JOIN emails e ON em.email_uid = e.uid"  # nosec B608

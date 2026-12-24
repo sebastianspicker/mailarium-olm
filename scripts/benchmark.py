@@ -32,17 +32,17 @@ def _distribution(samples: list[float]) -> dict[str, object]:
 def _vector_run(args: argparse.Namespace, *, defer: bool) -> dict[str, object]:
     import numpy as np
 
-    from mailarium.archive import open_archive_database, storage
+    from mailarium.archive import open_archive_database, vectors
 
     rng = np.random.default_rng(args.seed)
-    vectors = rng.normal(size=(args.rows, args.dimensions)).astype(np.float32)
-    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    samples = rng.normal(size=(args.rows, args.dimensions)).astype(np.float32)
+    samples /= np.linalg.norm(samples, axis=1, keepdims=True)
     ids = [f"synthetic-{index}__0" for index in range(args.rows)]
     metadata = [{"uid": f"synthetic-{index}"} for index in range(args.rows)]
     documents = ["Synthetic benchmark evidence."] * args.rows
     with tempfile.TemporaryDirectory(prefix="mailarium-benchmark-") as temporary:
         with open_archive_database(str(Path(temporary) / "archive.db")) as db:
-            collection = storage.get_vector_collection(
+            collection = vectors.get_vector_collection(
                 database=db, vector_index_path=str(Path(temporary) / "vectors"), model_id="synthetic", model_revision="1"
             )
             deferral = getattr(collection, "defer_checkpoints", None)
@@ -53,26 +53,26 @@ def _vector_run(args: argparse.Namespace, *, defer: bool) -> dict[str, object]:
                     stop = start + args.batch_size
                     collection.add(
                         ids=ids[start:stop],
-                        embeddings=vectors[start:stop],
+                        embeddings=samples[start:stop],
                         documents=documents[start:stop],
                         metadatas=metadata[start:stop],
                     )
             write_seconds = time.perf_counter() - started
             if collection.count() != args.rows or not collection.verify()["healthy"]:
                 raise RuntimeError("synthetic vector persistence or integrity check failed")
-            query = vectors[0].tolist()
+            query = samples[0].tolist()
             if collection.query(query_embeddings=[query], n_results=1)["ids"] != [[ids[0]]]:
                 raise RuntimeError("synthetic vector round trip returned the wrong nearest neighbor")
             statements: list[str] = []
             hashes = 0
-            original_hash = storage._sha256_file
+            original_hash = vectors._sha256_file
 
             def count_hash(path):
                 nonlocal hashes
                 hashes += 1
                 return original_hash(path)
 
-            storage._sha256_file = count_hash
+            vectors._sha256_file = count_hash
             db.conn.set_trace_callback(statements.append)
             try:
                 started = time.perf_counter()
@@ -81,7 +81,7 @@ def _vector_run(args: argparse.Namespace, *, defer: bool) -> dict[str, object]:
                 query_seconds = time.perf_counter() - started
             finally:
                 db.conn.set_trace_callback(None)
-                storage._sha256_file = original_hash
+                vectors._sha256_file = original_hash
                 collection.close()
             return {
                 "write_seconds": write_seconds,

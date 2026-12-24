@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 from ..sql import validate_sql_identifier as _validate_sql_identifier
-from .migrations import apply_pending_migrations_impl
+from .migrations import apply_pending_migrations_impl, execute_statements, log_schema_change
 
 
 def _table_columns(cur: sqlite3.Cursor, table: str) -> set[str]:
@@ -19,7 +19,9 @@ def _table_columns(cur: sqlite3.Cursor, table: str) -> set[str]:
 
 # This is the sole schema ledger.  Every opening connection applies forward
 # migrations through this version before archive repositories become usable.
-SCHEMA_VERSION = 36
+# An archive already at this version is not inspected further, so every change
+# to the DDL below needs a new version.
+SCHEMA_VERSION = 37
 _SCHEMA_VERSION = SCHEMA_VERSION
 
 _SCHEMA_SQL = """\
@@ -109,8 +111,6 @@ CREATE INDEX IF NOT EXISTS idx_emails_base_subject ON emails(base_subject);
 CREATE INDEX IF NOT EXISTS idx_message_segments_email_uid ON message_segments(email_uid, ordinal);
 CREATE INDEX IF NOT EXISTS idx_conversation_edges_child ON conversation_edges(child_uid);
 CREATE INDEX IF NOT EXISTS idx_conversation_edges_parent ON conversation_edges(parent_uid);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_conversation_edges_unique
-    ON conversation_edges(child_uid, parent_uid, edge_type);
 
 CREATE TABLE IF NOT EXISTS recipients (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -251,7 +251,8 @@ CREATE TABLE IF NOT EXISTS email_ingest_state (
     attachment_status TEXT DEFAULT 'not_requested',
     image_status TEXT DEFAULT 'not_requested',
     last_error TEXT DEFAULT '',
-    updated_at TEXT DEFAULT (datetime('now'))
+    updated_at TEXT DEFAULT (datetime('now')),
+    entity_extractor_key TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_email_ingest_state_vector_status ON email_ingest_state(vector_status);
 """
@@ -375,6 +376,7 @@ CREATE TABLE IF NOT EXISTS vector_chunks (
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_email_uid ON vector_chunks(email_uid, embedding_space);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_space_id ON vector_chunks(embedding_space, vector_id);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_content_hash ON vector_chunks(content_sha256, embedding_space);
+CREATE INDEX IF NOT EXISTS idx_vector_chunks_generation ON vector_chunks(embedding_space, model_id, model_revision);
 
 CREATE TABLE IF NOT EXISTS dense_vectors (
     vector_id     INTEGER PRIMARY KEY REFERENCES vector_chunks(vector_id) ON DELETE CASCADE,
@@ -531,26 +533,62 @@ CREATE INDEX IF NOT EXISTS idx_categories_name ON email_categories(category);
 """
 
 
+class ArchiveVersionError(RuntimeError):
+    """The archive was written by a newer Mailarium release."""
+
+
+def require_supported_schema(conn: sqlite3.Connection) -> int:
+    """Return the stored schema version, or 0 for a new file, and refuse an archive from a newer release."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").fetchone() is None:
+        return 0
+    version = int(conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_version").fetchone()[0])
+    if version > SCHEMA_VERSION:
+        raise ArchiveVersionError(
+            f"This archive uses schema {version}, but this Mailarium release supports schemas up to {SCHEMA_VERSION}. "
+            "Update Mailarium to open it. The archive was not changed."
+        )
+    return version
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
-    """Create all tables and run pending migrations."""
-    cur = conn.cursor()
-    cur.executescript(_SCHEMA_SQL)
-    cur.executescript(_ENTITY_SCHEMA_SQL)
-    cur.executescript(_KEYWORDS_TOPICS_SCHEMA_SQL)
-    cur.executescript(_CLUSTER_SCHEMA_SQL)
-    cur.executescript(_INGESTION_SCHEMA_SQL)
-    cur.executescript(_EVIDENCE_SCHEMA_SQL)
-    cur.executescript(_CUSTODY_SCHEMA_SQL)
-    cur.executescript(_SPARSE_SCHEMA_SQL)
-    cur.executescript(_VECTOR_SCHEMA_SQL)
-    cur.executescript(_ATTACHMENTS_SCHEMA_SQL)
-    cur.executescript(_EVENT_SCHEMA_SQL)
-    cur.executescript(_LANGUAGE_SURFACE_SCHEMA_SQL)
-    cur.executescript(_INGEST_CHECKPOINT_SCHEMA_SQL)
-    cur.executescript(_CATEGORIES_SCHEMA_SQL)
+    """Create all tables and run pending migrations in one transaction."""
+    if require_supported_schema(conn) == SCHEMA_VERSION:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Another process may have upgraded the archive while this one waited for the write lock.
+        previous = require_supported_schema(conn)
+        if previous != SCHEMA_VERSION:
+            _upgrade_schema(conn.cursor(), previous)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    log_schema_change(previous, SCHEMA_VERSION)
+
+
+def _upgrade_schema(cur: sqlite3.Cursor, previous: int) -> None:
+    """Install missing tables and apply the migrations newer than ``previous`` within the caller's transaction."""
+    for script in (
+        _SCHEMA_SQL,
+        _ENTITY_SCHEMA_SQL,
+        _KEYWORDS_TOPICS_SCHEMA_SQL,
+        _CLUSTER_SCHEMA_SQL,
+        _INGESTION_SCHEMA_SQL,
+        _EVIDENCE_SCHEMA_SQL,
+        _CUSTODY_SCHEMA_SQL,
+        _SPARSE_SCHEMA_SQL,
+        _VECTOR_SCHEMA_SQL,
+        _ATTACHMENTS_SCHEMA_SQL,
+        _EVENT_SCHEMA_SQL,
+        _LANGUAGE_SURFACE_SCHEMA_SQL,
+        _INGEST_CHECKPOINT_SCHEMA_SQL,
+        _CATEGORIES_SCHEMA_SQL,
+    ):
+        execute_statements(cur, script)
     apply_pending_migrations_impl(
-        conn,
         cur,
+        current=previous,
         schema_version=_SCHEMA_VERSION,
         table_columns=_table_columns,
         sparse_schema_sql=_SPARSE_SCHEMA_SQL,
@@ -561,4 +599,3 @@ def init_schema(conn: sqlite3.Connection) -> None:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_attachments_attachment_id ON attachments(attachment_id)")
     if "content_sha256" in attachment_columns:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_attachments_content_sha256 ON attachments(content_sha256)")
-    conn.commit()

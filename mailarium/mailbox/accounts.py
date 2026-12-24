@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 from .policy import (
@@ -111,6 +112,8 @@ class MailboxAccounts:
             account,
             self.store.accounts.list_folders(account_id),
         )
+        if configuration_problem is None:
+            configuration_problem = _missing_client_problem(str(account.get("auth_mode") or ""))
         credentials_available = _credential_environment_available(str(account.get("credential_ref") or ""))
         problems = _readiness_problems(
             configuration_problem,
@@ -179,6 +182,12 @@ def _readiness_configuration_problem(
     except ValueError as exc:
         return str(exc)
     return None
+
+
+def _missing_client_problem(auth_mode: str) -> str | None:
+    if auth_mode != "ntlm" or all(find_spec(name) for name in ("requests", "requests_ntlm")):
+        return None
+    return "NTLM needs the ews-ntlm extra, which is not installed."
 
 
 def _readiness_problems(

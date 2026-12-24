@@ -29,11 +29,13 @@ Use `RUNTIME_PROFILE` as the first lever, then override individual flags only wh
 
 Environment overrides still win. For example, `RUNTIME_PROFILE=quality` plus `RERANK_ENABLED=false` keeps the rest of the quality defaults but disables cross-encoder fallback.
 
+An unknown `RUNTIME_PROFILE`, `MCP_MODEL_PROFILE`, or `EMBEDDING_LOAD_MODE` stops the program with an error that lists the valid values, because a fallback could allow a download. For these three and for the numbers and switches defined in `platform/settings.py`, surrounding spaces are ignored and an empty value means the default. Those switches accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. A number or switch that cannot be read is logged as a warning and the default applies.
+
 ## Model Load Modes
 
-`EMBEDDING_LOAD_MODE` controls what happens when required embedding and
-reranking model weights are not already available locally. It does not control
-spaCy's entity-extraction model bootstrap.
+`EMBEDDING_LOAD_MODE` controls what happens when required embedding, image, and
+reranking model weights are not already available locally, also for local
+fine-tuning. It does not control spaCy's entity-extraction model bootstrap.
 
 | Mode | Behavior |
 | --- | --- |
@@ -56,7 +58,8 @@ embedding space. The defaults are:
 
 When overriding either model, set its revision variable explicitly. An empty or
 floating model override is rejected. Changing a configured model or revision
-requires resetting that embedding space and re-ingesting it.
+requires `reset-index`, followed by `--reembed` or by ingesting the archive
+again. Image vectors come back only from an ingest with `--embed-images`.
 
 ## Apple Silicon Guidance
 
@@ -75,7 +78,7 @@ Why:
 
 - `DEVICE=auto` resolves to `mps` when the local Torch build supports Apple Metal.
 - `EMBEDDING_BATCH_SIZE=0` resolves to `32` on a 16 GB M-series machine.
-- `INGEST_BATCH_COOLDOWN=1` is the safer sustained-ingest default on fanless Air hardware.
+- `INGEST_BATCH_COOLDOWN=1` pauses one second after each batch, which is safer for sustained ingests on fanless Air hardware. The default is no pause.
 - `MPS_CACHE_CLEAR_ENABLED=0` remains the conservative default because `torch.mps.empty_cache()` is not stable on every stack.
 
 ## Runtime Summary and Diagnostics
@@ -153,10 +156,78 @@ elapsed time.
 | `EMBEDDING_BATCH_SIZE` | `0` | resolved at runtime when left on auto |
 | `MPS_CACHE_CLEAR_ENABLED` | `0` | opt into `torch.mps.empty_cache()` only if your stack is stable |
 | `MPS_CACHE_CLEAR_INTERVAL` | `1` | cache-clear frequency when enabled |
-| `INGEST_BATCH_COOLDOWN` | `1` | thermal cooldown between ingestion batches |
-| `INGEST_WAL_CHECKPOINT_INTERVAL` | `10` | SQLite WAL checkpoint cadence |
+| `INGEST_BATCH_COOLDOWN` | `0` | seconds to pause between ingestion batches |
+| `INGEST_WAL_CHECKPOINT_INTERVAL` | `10` | SQLite WAL checkpoint after this many batches; `0` turns it off |
 | `SPARSE_ENABLED` | profile-dependent | enable learned sparse vectors |
 | `LATE_INTERACTION_ENABLED` | profile-dependent | enable the configured local late-interaction runner |
+
+## Further Settings
+
+Retrieval and models:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TOP_K` | `10` | results per search when the request names no number; 1 to 1000 |
+| `HYBRID_ENABLED` | profile-dependent; off in `balanced` | combine semantic with keyword search |
+| `RERANK_ENABLED` | profile-dependent; off in `balanced` | rerank results with a cross-encoder |
+| `RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | cross-encoder used for reranking |
+| `SPARSE_MODEL` | `opensearch-project/opensearch-neural-sparse-encoding-multilingual-v1` | sparse encoder, used only with `SPARSE_ENABLED` |
+| `SPARSE_MODEL_REVISION` | empty | optional Hugging Face revision of the sparse model |
+| `IMAGE_SEARCH_ENABLED` | `0` | include the image vector space in text queries |
+| `IMAGE_EMBED_ALLOW_LOW_MEMORY` | `0` | allow image embedding on machines with less than 24 GB of memory |
+| `LATE_INTERACTION_RUNNER` | empty | absolute path of the local late-interaction executable |
+| `LATE_INTERACTION_RUNNER_SHA256` | empty | expected SHA-256 digest of that executable |
+| `LATE_INTERACTION_RUNNER_DIRECTORY` | empty | absolute directory that must contain the executable |
+| `LATE_INTERACTION_MODEL_PATH` | empty | local model directory for the runner |
+
+Output and analysis:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LOG_LEVEL` | `INFO` | Python logging level |
+| `ANALYTICS_TIMEZONE` | `local` | time zone for temporal analysis: `local` or an IANA name such as `Europe/Berlin`; `local` follows `TZ`, then the system |
+| `SCAN_SESSION_TTL` | `3600` | seconds until an unused MCP scan session is forgotten |
+| `ENTITY_TEXT_MAX_CHARS` | `12000` | characters of one message passed to entity extraction; at least 2000 |
+
+`MCP_MODEL_PROFILE` (`auto`, `tight`, `balanced`, or `generous`; default
+`auto`, the same as `balanced`) selects how much MCP tools return. Each limit
+can also be set on its own:
+
+| Variable | `tight` | `balanced` | `generous` | Description |
+| --- | ---: | ---: | ---: | --- |
+| `MCP_MAX_BODY_CHARS` | 300 | 500 | 800 | characters per message body in search results; `0` is unlimited |
+| `MCP_MAX_RESPONSE_TOKENS` | 4000 | 8000 | 16000 | estimated tokens per search response; `0` is unlimited |
+| `MCP_MAX_FULL_BODY_CHARS` | 5000 | 10000 | 20000 | characters of a full body in `email_deep_context`; `0` is unlimited |
+| `MCP_MAX_JSON_RESPONSE_CHARS` | 16000 | 32000 | 64000 | characters per JSON response; `0` is unlimited |
+| `MCP_MAX_TRIAGE_RESULTS` | 30 | 50 | 100 | results per `email_triage` call |
+| `MCP_MAX_SEARCH_RESULTS` | 15 | 30 | 50 | results per `email_search_structured` call |
+
+Ingestion:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `INGEST_CHECKPOINT_BUSY_TIMEOUT_MS` | `100` | wait for a locked archive before a progress update is skipped; run start and end use the normal five seconds |
+| `INGEST_RECORD_OLM_SHA256` | `0` | set to `1` to store the checksum of the `.olm` file with each run |
+| `OLM_MAX_XML_BYTES` | `50000000` | size limit for one XML file in the export |
+| `OLM_MAX_XML_FILES` | `500000` | number of XML files read from one export |
+| `OLM_MAX_TOTAL_XML_BYTES` | `20000000000` | total XML size read from one export |
+| `ATTACHMENT_OCR_LANG` | `deu+eng` | Tesseract languages |
+| `ATTACHMENT_OCR_PSM` | `6` | Tesseract page segmentation mode; 0 to 13 |
+| `ATTACHMENT_PDF_OCR_MAX_PAGES` | `5` | pages of one PDF read by OCR; 1 to 50 |
+
+Where each variable is read, and which ones `.env` cannot set for every
+command, is described in
+[Operations: Configuration sources and precedence](OPERATIONS.md#configuration-sources-and-precedence).
+
+## Index Publication
+
+After a change, Mailarium applies the changed vectors to a copy of the
+published USearch file and replaces the file atomically. It builds the whole
+index anew when more than 20 percent of the rows changed, when as many changes
+as rows have accumulated since the last such point, or when the published file
+is missing or does not match SQLite. A full build reads vectors in blocks, so
+its memory use is about the size of the index. It holds a read transaction
+meanwhile, so the SQLite WAL can grow until it ends if other processes write.
 
 ## Scope and Retrieval Policy
 
@@ -169,6 +240,11 @@ The policy is deterministic and explainable: query shape selects semantic and
 keyword channel weights for weighted RRF, then the configured sparse and
 reranking stages apply. Embedding, sparse, and reranking models are used during
 retrieval; no online self-training occurs from query or mailbox data.
+
+Query expansion (`--expand-query`, `expand_query`) appends related keywords from
+the archive's keyword table. No ingest step fills that table today, so the option
+leaves a query unchanged. Umlauts need no expansion in hybrid search: the BM25
+index matches `Vergütung` and `Verguetung` alike.
 
 ## Offline and CI-Like Runs
 

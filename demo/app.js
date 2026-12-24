@@ -68,7 +68,10 @@
 
   function renderInspect() {
     const list = candidates();
-    if (!list.some((message) => message.id === state.selectedId)) state.selectedId = list[0]?.id ?? null;
+    if (!list.some((message) => message.id === state.selectedId)) {
+      state.selectedId = list[0]?.id ?? null;
+      resetCapture();
+    }
     const chips = [state.mode, state.folder.trim() && `Folder: ${state.folder.trim()}`].filter(Boolean)
       .map((chip) => `<span class="chip">${escape(chip)}</span>`).join("");
     $("#result-summary").innerHTML = `<strong>${plural(list.length, "candidate message", "candidate messages")}</strong>` +
@@ -329,18 +332,29 @@
     { label: "Live mailbox", detail: "Disabled here", page: "mailbox" },
     { label: "Switch light", detail: "Day / night", action: () => toggleTheme() },
   ];
-  function renderCommands(query = "") {
+  function matchingCommands(query) {
     const needle = query.toLowerCase();
-    const matches = commands.filter((command) => `${command.label} ${command.detail}`.toLowerCase().includes(needle));
+    return commands.filter((command) => `${command.label} ${command.detail}`.toLowerCase().includes(needle));
+  }
+  function runCommand(command) {
+    $("#command-palette").close();
+    if (command.page) goToPage(command.page);
+    else command.action();
+  }
+  // Enter would otherwise submit the dialog form through its first button, "Esc".
+  function runFirstMatch(event) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const [first] = matchingCommands(event.target.value);
+    if (first) runCommand(first);
+  }
+  function renderCommands(query = "") {
+    const matches = matchingCommands(query);
     $("#command-list").innerHTML = matches.map((command) =>
       `<button class="command-item" type="button" data-command="${commands.indexOf(command)}">${escape(command.label)}<small>${escape(command.detail)}</small></button>`,
     ).join("") || '<p class="hint">No matching command.</p>';
-    $$("[data-command]").forEach((button) => button.addEventListener("click", () => {
-      const command = commands[Number(button.dataset.command)];
-      $("#command-palette").close();
-      if (command.page) goToPage(command.page);
-      else command.action();
-    }));
+    $$("[data-command]").forEach((button) =>
+      button.addEventListener("click", () => runCommand(commands[Number(button.dataset.command)])));
   }
   function openPalette() {
     const palette = $("#command-palette");
@@ -416,6 +430,7 @@
     $("#theme-toggle").addEventListener("click", toggleTheme);
     $("#command-open").addEventListener("click", openPalette);
     $("#command-filter").addEventListener("input", (event) => renderCommands(event.target.value));
+    $("#command-filter").addEventListener("keydown", runFirstMatch);
     document.addEventListener("keydown", (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();

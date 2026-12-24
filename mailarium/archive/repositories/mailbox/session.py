@@ -7,10 +7,8 @@ Graph, or local-file calls and supply only stable source identities/change keys.
 from __future__ import annotations
 
 import sqlite3
-import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from pathlib import Path
 from typing import Protocol
 
 from ...schema.mailbox import initialize_mailbox_schema
@@ -20,11 +18,10 @@ from ...session import ArchiveSession
 class MailboxSession:
     """Small transactional state layer for source adapters and action executors.
 
-    In shared mode the session uses the archive's connection and the archive's
-    single operation lock, so mailbox writes serialize with every archive
-    repository.  In standalone mode it owns one SQLite file and its own lock.
-    Writes always run under the lock inside ``BEGIN IMMEDIATE``; reads run on
-    the connection without taking the lock, as they always have.
+    The session uses the archive's connection and the archive's single
+    operation lock, so mailbox reads and writes serialize with every archive
+    repository: on the shared connection, a read beside another thread's open
+    transaction would see changes that may still be rolled back.
     """
 
     def __init__(
@@ -32,12 +29,10 @@ class MailboxSession:
         connection: Callable[[], sqlite3.Connection],
         operation: Callable[[], AbstractContextManager[object]],
         *,
-        owned_connection: sqlite3.Connection | None = None,
         archive: ArchiveSession | None = None,
     ) -> None:
         self._connection = connection
         self._operation_context = operation
-        self._owned_connection = owned_connection
         self.archive = archive
         self._batch_cursor: sqlite3.Cursor | None = None
         self.initialize()
@@ -47,30 +42,19 @@ class MailboxSession:
         """Bind mailbox persistence to the archive connection and its operation lock."""
         return cls(lambda: archive.conn, archive.operation, archive=archive)
 
-    @classmethod
-    def standalone(cls, path: str | Path) -> MailboxSession:
-        """Open a separate mailbox-state SQLite file whose lifetime this session owns."""
-        connection = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=5000")
-        lock = threading.RLock()
-        return cls(lambda: connection, lambda: lock, owned_connection=connection)
-
     @property
     def conn(self) -> sqlite3.Connection:
         """Return the connection that stores mailbox state."""
         return self._connection()
 
-    def close(self) -> None:
-        """Close the SQLite connection when this session created and owns it."""
-        if self._owned_connection is not None:
-            self._owned_connection.close()
-
     def initialize(self) -> None:
         """Install the mailbox schema within the session's serialized operation context."""
         with self._operation_context():
             initialize_mailbox_schema(self.conn)
+
+    def operation(self) -> AbstractContextManager[object]:
+        """Hold the lock of the shared connection."""
+        return self._operation_context()
 
     @contextmanager
     def batch_write(self) -> Iterator[None]:
@@ -118,6 +102,10 @@ class MailboxSessionRepository:
     def conn(self) -> sqlite3.Connection:
         """Return the connection that stores mailbox state."""
         return self._session.conn
+
+    def operation(self) -> AbstractContextManager[object]:
+        """Hold the lock of the shared connection for one complete call."""
+        return self._session.operation()
 
     def shares_archive(self, database: SessionOwner) -> bool:
         """Return whether this mailbox state uses ``database``'s connection and operation lock."""

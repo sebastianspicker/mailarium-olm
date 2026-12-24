@@ -27,8 +27,6 @@ class SparseVectorRepository(ArchiveRepository):
         *,
         model_id: str = "",
         model_revision: str = "",
-        vocab_hash: str = "",
-        generation: int = 1,
     ) -> int:
         """Insert sparse vectors for chunks. Returns count of inserted rows."""
         if len(chunk_ids) != len(sparse_vectors):
@@ -52,8 +50,6 @@ class SparseVectorRepository(ArchiveRepository):
                     len(token_ids),
                     model_id,
                     model_revision,
-                    vocab_hash,
-                    max(int(generation), 1),
                 )
             )
 
@@ -62,8 +58,8 @@ class SparseVectorRepository(ArchiveRepository):
             self.conn.executemany(
                 """INSERT OR REPLACE INTO sparse_vectors(
                        chunk_id, token_ids, weights, num_tokens,
-                       model_id, model_revision, vocab_hash, generation
-                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                       model_id, model_revision
+                   ) VALUES(?, ?, ?, ?, ?, ?)""",
                 rows,
             )
             if not external_transaction:
@@ -82,11 +78,8 @@ class SparseVectorRepository(ArchiveRepository):
         model_revision: str | None = None,
     ):
         """Yield sparse vectors row-by-row to avoid full corpus materialization."""
-        # A generator starts executing after the public-method wrapper has
-        # returned, so it must retain the operation lock for iteration itself.
-        with self.operation():
-            for row in self._iter_sparse_rows(model_id=model_id, model_revision=model_revision):
-                yield _decode_sparse_row(row)
+        for row in self._iter_sparse_rows(model_id=model_id, model_revision=model_revision):
+            yield _decode_sparse_row(row)
 
     def _iter_sparse_rows(
         self,

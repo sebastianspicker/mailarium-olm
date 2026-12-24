@@ -7,10 +7,12 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
-from .presentation import relevance_label
+from .presentation import relevance_label, single_line_markup
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
+
+_PAGE_SIZE = 100
 
 
 def render_evidence_page(
@@ -35,8 +37,9 @@ def render_evidence_page(
         return
 
     categories = _render_evidence_overview(database)
-    items, total, cat_filter, min_relevance = _select_evidence_items(database, categories)
-    _render_evidence_items(items, total)
+    items, total, page, cat_filter, min_relevance = _select_evidence_items(database, categories)
+    _render_evidence_items(items, total, page)
+    _render_page_controls(total, page)
     _render_export_handoff(cat_filter, min_relevance, bool(items))
     st.caption("Custody checks, dossiers and PDF export are available through the CLI and MCP evidence tools.")
 
@@ -58,7 +61,10 @@ def _render_evidence_overview(db: ArchiveDatabase) -> list[dict[str, Any]]:
         + "</dl>",
         unsafe_allow_html=True,
     )
-    st.caption("A text match follows the stored quote normalization. It confirms the words, not the analyst's conclusion.")
+    st.caption(
+        "A text match means that the quote occurs literally in the subject or body text. "
+        "It confirms the words, not the analyst's conclusion."
+    )
 
     categories = db.evidence.evidence_categories()
     cats_with_items = [category for category in categories if category["count"] > 0]
@@ -73,7 +79,7 @@ def _render_evidence_overview(db: ArchiveDatabase) -> list[dict[str, Any]]:
 
 def _select_evidence_items(
     db: ArchiveDatabase, categories: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], int, str | None, int]:
+) -> tuple[list[dict[str, Any]], int, int, str | None, int]:
     """Collect evidence filters and run text search or filtered listing accordingly."""
     st.markdown("<h2 class='ledger-heading'>Findings</h2>", unsafe_allow_html=True)
     browse_col1, browse_col2, browse_col3 = st.columns([1, 1, 1.4])
@@ -93,14 +99,42 @@ def _select_evidence_items(
     cat_filter = None if selected_cat == "All" else selected_cat
     rel_filter = min_rel if min_rel > 1 else None
 
-    if text_filter.strip():
-        result = db.evidence.search_evidence(query=text_filter.strip(), category=cat_filter, min_relevance=rel_filter, limit=100)
-    else:
-        result = db.evidence.list_evidence(category=cat_filter, min_relevance=rel_filter, limit=100)
-    return result["items"], result["total"], cat_filter, int(min_rel)
+    query = text_filter.strip()
+    selection = (query, cat_filter, rel_filter)
+    if st.session_state.get("web_evidence_filters") != selection:
+        st.session_state["web_evidence_filters"] = selection
+        st.session_state["web_evidence_page"] = 0
+    page = int(st.session_state.get("web_evidence_page", 0))
+    result = _evidence_page(db, query, cat_filter, rel_filter, page)
+    if page and not result["items"]:
+        page = st.session_state["web_evidence_page"] = max(0, (result["total"] - 1) // _PAGE_SIZE)
+        result = _evidence_page(db, query, cat_filter, rel_filter, page)
+    return result["items"], result["total"], page, cat_filter, int(min_rel)
 
 
-def _render_evidence_items(items: list[dict[str, Any]], total: int) -> None:
+def _evidence_page(db: ArchiveDatabase, query: str, category: str | None, min_relevance: int | None, page: int) -> dict[str, Any]:
+    """Load one newest-first page of the ledger, by text search when a query is given."""
+    paging: dict[str, Any] = {"limit": _PAGE_SIZE, "offset": page * _PAGE_SIZE, "newest_first": True}
+    if query:
+        return db.evidence.search_evidence(query=query, category=category, min_relevance=min_relevance, **paging)
+    return db.evidence.list_evidence(category=category, min_relevance=min_relevance, **paging)
+
+
+def _render_page_controls(total: int, page: int) -> None:
+    """Offer the older and newer pages when the findings do not fit on one."""
+    if total <= _PAGE_SIZE:
+        return
+    previous, following = st.columns(2, gap="small")
+    if previous.button("Previous", key="evidence-previous", disabled=page == 0, use_container_width=True):
+        st.session_state["web_evidence_page"] = page - 1
+        st.rerun()
+    last_page = (total - 1) // _PAGE_SIZE
+    if following.button("Next", key="evidence-next", disabled=page >= last_page, use_container_width=True):
+        st.session_state["web_evidence_page"] = page + 1
+        st.rerun()
+
+
+def _render_evidence_items(items: list[dict[str, Any]], total: int, page: int) -> None:
     """Render each finding as a ledger entry: register, source, exact quote, interpretation."""
     if not items:
         st.markdown(
@@ -110,7 +144,8 @@ def _render_evidence_items(items: list[dict[str, Any]], total: int) -> None:
             unsafe_allow_html=True,
         )
         return
-    shown = f"{len(items)} of {total}" if total > len(items) else f"{total}"
+    start = page * _PAGE_SIZE + 1
+    shown = f"{start}–{start + len(items) - 1} of {total}" if total > len(items) else f"{total}"
     st.caption(f"{shown} {'finding' if total == 1 else 'findings'}, newest first")
     st.markdown("".join(_evidence_entry_html(item) for item in items), unsafe_allow_html=True)
 
@@ -146,7 +181,7 @@ def _evidence_entry_html(item: dict[str, Any]) -> str:
         + (f" · To {html_escape(str(item.get('recipients')))}" if item.get("recipients") else "")
         + "</p>"
     )
-    return (
+    return single_line_markup(
         f"<article class='evidence-entry'><div class='evidence-entry-register'>{register}</div>"
         f"<div class='evidence-entry-body'>{body}</div></article>"
     )

@@ -14,12 +14,13 @@
   </div>
   <div class="evidence-quote">&ldquo;{{ item.key_quote }}&rdquo;</div>
   <div class="evidence-meta">
+    <strong>Quote check:</strong> {{ item.quote_match.note }}<br>
     <strong>Summary:</strong> {{ item.summary }}<br>
-    <strong>From:</strong> {{ item.sender_name }} &lt;{{ item.sender_email }}&gt;<br>
-    {% if item.recipients %}<strong>To:</strong> {{ item.recipients }}<br>{% endif %}
-    <strong>Subject:</strong> {{ item.subject }}<br>
+    <strong>From:</strong> {{ item.sender_name | visible }} &lt;{{ item.sender_email | visible }}&gt;<br>
+    {% if item.recipients %}<strong>To:</strong> {{ item.recipients | visible }}<br>{% endif %}
+    <strong>Subject:</strong> {{ item.subject | visible }}<br>
     {% if item.appendix_ref %}<strong>Source:</strong> Appendix <a href="#appendix-{{ item.appendix_ref }}">{{ item.appendix_ref }}</a><br>{% endif %}
-    {% if item.thread_topic %}<strong>Thread:</strong> {{ item.thread_topic }}<br>{% endif %}
+    {% if item.thread_topic %}<strong>Thread:</strong> {{ item.thread_topic | visible }}<br>{% endif %}
     {% if item.created_at_formatted %}<strong>Collected:</strong> {{ item.created_at_formatted }}<br>{% endif %}
     {% if item.has_updated %}<strong>Updated:</strong> {{ item.updated_at_formatted }}<br>{% endif %}
     <strong>Email UID:</strong> <span style="font-family: monospace; font-size: 10px;">{{ item.email_uid }}</span>

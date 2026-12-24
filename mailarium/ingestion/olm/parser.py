@@ -20,27 +20,27 @@ import logging
 import os
 import zipfile
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, cast
 
-from lxml import etree
-
 from mailarium.platform.sanitization import sanitize_untrusted_text
+from mailarium.platform.settings import env_int
 
 from ..records import ParsedMessage
 from .xml_helpers import (
+    _MAX_STORED_INT,
     _SAFE_ZIP_COMPRESSION,
     _apply_attachment_payload_metadata,
-    _extract_attachment_contents,
     _extract_attachment_payloads,
     _read_limited_bytes,
 )
 from .xml_parser import parse_email_xml
 
 logger = logging.getLogger(__name__)
-MAX_XML_BYTES = int(os.environ.get("OLM_MAX_XML_BYTES", 50_000_000))  # 50 MB default
-MAX_XML_FILES = int(os.environ.get("OLM_MAX_XML_FILES", 500_000))
-MAX_TOTAL_XML_BYTES = int(os.environ.get("OLM_MAX_TOTAL_XML_BYTES", 20_000_000_000))  # 20 GB default
+# Defaults of the environment variables OLM_MAX_XML_BYTES, OLM_MAX_XML_FILES and OLM_MAX_TOTAL_XML_BYTES.
+MAX_XML_BYTES = 50_000_000
+MAX_XML_FILES = 500_000
+MAX_TOTAL_XML_BYTES = 20_000_000_000
 
 
 def parse_olm(
@@ -72,7 +72,11 @@ def parse_olm(
 
     report = {} if report is None else report
     with zipfile.ZipFile(olm_path, "r") as zf:
-        limits = _ArchiveLimits(MAX_XML_FILES, MAX_TOTAL_XML_BYTES, MAX_XML_BYTES)
+        limits = _ArchiveLimits(
+            max_files=env_int("OLM_MAX_XML_FILES", MAX_XML_FILES),
+            max_total_bytes=env_int("OLM_MAX_TOTAL_XML_BYTES", MAX_TOTAL_XML_BYTES),
+            max_bytes=env_int("OLM_MAX_XML_BYTES", MAX_XML_BYTES),
+        )
         processed = _ArchiveProgress()
         for info in zf.infolist():
             if not _is_message_xml(info.filename):
@@ -84,15 +88,14 @@ def parse_olm(
             # checksum-failing entries cannot evade the archive-wide budgets.
             processed.files += 1
             processed.bytes += info.file_size
-            email, size, xml_bytes = _parse_archive_member(zf, info, limits)
-            if size is None:
+            email = _parse_archive_member(zf, info, limits)
+            if email is None:
                 report["skipped_members"] = report.get("skipped_members", 0) + 1
                 continue
-            if email:
-                if extract_attachments:
-                    _populate_attachment_contents(email, zf, info.filename, xml_bytes)
-                _clear_transient_xml(email)
-                yield email
+            if extract_attachments:
+                _populate_attachment_contents(email, zf, info.filename)
+            _clear_transient_xml(email)
+            yield email
 
 
 @dataclass
@@ -132,45 +135,61 @@ def _parse_archive_member(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     limits: _ArchiveLimits,
-) -> tuple[ParsedMessage | None, int | None, bytes]:
+) -> ParsedMessage | None:
+    """Parse one bounded member; None means that it was logged and has to be counted as skipped."""
     safe_name = sanitize_untrusted_text(info.filename)
     if info.file_size > limits.max_bytes:
         logger.warning("Skipping oversized XML payload (%s bytes): %s", info.file_size, safe_name)
-        return None, None, b""
+        return None
     if info.compress_type not in _SAFE_ZIP_COMPRESSION:
         logger.warning("Skipping XML payload with unsupported ZIP compression: %s", safe_name)
-        return None, None, b""
+        return None
     try:
         with zf.open(info) as file_obj:
             xml_bytes = _read_limited_bytes(file_obj, byte_limit=limits.max_bytes)
-        return parse_email_xml(xml_bytes, info.filename), len(xml_bytes), xml_bytes
+        email = parse_email_xml(xml_bytes, info.filename)
+        if email is not None:
+            _require_storable(email)
+        return email
     except Exception as exc:  # pragma: no cover - defensive branch
         logger.warning("Failed to parse %s: %s", safe_name, sanitize_untrusted_text(str(exc)))
-        return None, None, b""
+        return None
+
+
+def _require_storable(value: Any) -> None:
+    """Raise if a parsed value cannot be stored, so one message is skipped instead of failing its whole batch."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, int):
+        if abs(value) > _MAX_STORED_INT:
+            raise ValueError("integer exceeds the 64-bit storage range")
+    elif isinstance(value, dict):
+        for item in value.items():
+            _require_storable(item)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _require_storable(item)
+    elif is_dataclass(value):
+        for field in fields(value):
+            _require_storable(getattr(value, field.name))
 
 
 def _populate_attachment_contents(
     email: ParsedMessage,
     zf: zipfile.ZipFile,
     xml_path: str,
-    xml_bytes: bytes,
 ) -> None:
     """Attach bounded archive payloads to parsed attachment metadata in matching order."""
     transient = cast(Any, email)
     transient._attachment_payload_extraction_failed = False
     try:
-        root = getattr(email, "_olm_root", None)
-        ns = getattr(email, "_olm_ns", None)
-        if isinstance(root, etree._Element) and isinstance(ns, dict):
-            payloads = _extract_attachment_payloads(root, ns, xml_path, zf)
-            email.attachment_contents = [
-                (str(item.get("name") or ""), cast(bytes, item.get("content") or b""))
-                for item in payloads
-                if item.get("content") is not None and str(item.get("name") or "")
-            ]
-            _apply_attachment_payload_metadata(getattr(email, "attachments", []) or [], payloads)
-        else:
-            email.attachment_contents = _extract_attachment_contents(xml_bytes, xml_path, zf)
+        payloads = _extract_attachment_payloads(transient._olm_root, transient._olm_ns, xml_path, zf)
+        email.attachment_contents = [
+            (str(item.get("name") or ""), cast(bytes, item.get("content") or b""))
+            for item in payloads
+            if item.get("content") is not None and str(item.get("name") or "")
+        ]
+        _apply_attachment_payload_metadata(getattr(email, "attachments", []) or [], payloads)
     except Exception as exc:
         logger.warning(
             "Attachment extraction failed for %s: %s",

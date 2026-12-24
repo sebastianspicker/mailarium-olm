@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess  # nosec B404
 import sys
+from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def _reject_legacy_environment() -> None:
     """Reject removed product-prefixed variables instead of silently ignoring them."""
     for legacy_name, replacement in _LEGACY_ENV_REPLACEMENTS.items():
         if legacy_name in os.environ:
-            raise ValueError(f"{legacy_name} was removed in 0.5; use {replacement}")
+            raise PathPolicyError(f"{legacy_name} was removed in 0.5; use {replacement}")
 
 
 def _split_env_path_list(raw: str) -> list[str]:
@@ -67,14 +68,19 @@ def _platform_runtime_home() -> Path:
     return base / "mailarium"
 
 
+def _configured_runtime_home() -> str:
+    """Return the explicit runtime home, or an empty string when the variable is unset or blank."""
+    return os.getenv(_RUNTIME_HOME_ENV, "").strip()
+
+
 def runtime_home() -> Path:
     """Choose an absolute runtime data directory, honoring the explicit environment override."""
     _reject_legacy_environment()
-    configured = os.getenv(_RUNTIME_HOME_ENV)
+    configured = _configured_runtime_home()
     if configured:
         candidate = Path(configured).expanduser()
         if not candidate.is_absolute():
-            raise ValueError(f"{_RUNTIME_HOME_ENV} must be an absolute path")
+            raise PathPolicyError(f"{_RUNTIME_HOME_ENV} must be an absolute path")
         return normalize_local_path(str(candidate), field_name=_RUNTIME_HOME_ENV)
     if _is_repository_checkout():
         return repo_root().resolve()
@@ -93,7 +99,7 @@ def _normalized_roots(default_roots: tuple[str, ...], *, env_var: str) -> tuple[
     configured = _split_env_path_list(os.getenv(env_var, ""))
     relative = [item for item in configured if not Path(item).expanduser().is_absolute()]
     if relative:
-        raise ValueError(f"{env_var} must contain only absolute paths")
+        raise PathPolicyError(f"{env_var} must contain only absolute paths")
     roots: list[Path] = [root / rel for rel in default_roots]
     roots.extend(Path(item).expanduser() for item in configured)
     return _deduplicated_resolved_roots(roots)
@@ -127,6 +133,14 @@ def _reject_unsafe_path_text(value: str, *, field_name: str) -> None:
         raise PathPolicyError(f"{field_name} must not contain null bytes")
     if ".." in Path(value).parts:
         raise PathPolicyError(f"{field_name} must not traverse parent directories with '..'")
+
+
+def _anchored_path_text(value: str, base: Path, *, field_name: str) -> str:
+    """Expand ``~`` and anchor a relative path at ``base``; the caller resolves it and checks containment."""
+    _reject_unsafe_path_text(value, field_name=field_name)
+    if not value.strip():
+        raise PathPolicyError(f"{field_name} must not be empty")
+    return str(base / os.path.expanduser(value))
 
 
 def normalize_local_path(value: str, *, field_name: str = "path") -> Path:
@@ -204,11 +218,11 @@ def allowed_local_read_roots() -> tuple[Path, ...]:
 def allowed_runtime_roots() -> tuple[Path, ...]:
     """Return runtime roots appropriate to an installed app or an editable repository checkout."""
     _reject_legacy_environment()
-    if os.getenv(_RUNTIME_HOME_ENV) or not _is_repository_checkout():
+    if _configured_runtime_home() or not _is_repository_checkout():
         configured = _split_env_path_list(os.getenv("MAILARIUM_ALLOWED_RUNTIME_ROOTS", ""))
         relative = [item for item in configured if not Path(item).expanduser().is_absolute()]
         if relative:
-            raise ValueError("MAILARIUM_ALLOWED_RUNTIME_ROOTS must contain only absolute paths")
+            raise PathPolicyError("MAILARIUM_ALLOWED_RUNTIME_ROOTS must contain only absolute paths")
         roots = [runtime_home(), *(Path(item).expanduser() for item in configured)]
         return _deduplicated_resolved_roots(roots)
     return _normalized_roots(_DEFAULT_RUNTIME_ROOTS, env_var="MAILARIUM_ALLOWED_RUNTIME_ROOTS")
@@ -216,9 +230,8 @@ def allowed_runtime_roots() -> tuple[Path, ...]:
 
 def validate_output_path(value: str, *, field_name: str = "Output path") -> Path:
     """Validate output path containment under configured write roots."""
-    candidate = value if os.path.isabs(value) else str(_default_roots_base() / value)
-    _reject_unsafe_path_text(candidate, field_name=field_name)
-    normalized = str(_on_disk_spelling(Path(os.path.realpath(os.path.expanduser(candidate)))))
+    candidate = _anchored_path_text(value, _default_roots_base(), field_name=field_name)
+    normalized = str(_on_disk_spelling(Path(os.path.realpath(candidate))))
     roots = allowed_output_roots()
     for root in roots:
         root_text = str(root)
@@ -242,7 +255,22 @@ def validate_new_output_path(value: str, *, field_name: str = "Output path") -> 
 
 
 def validate_local_read_path(value: str, *, field_name: str = "path") -> Path:
-    """Validate local read paths against allowlisted roots."""
+    """Validate local read paths against allowlisted roots.
+
+    A relative path names a file in the working directory, or else one below the repository or runtime home.
+    """
+    in_working_directory = _anchored_path_text(value, Path.cwd(), field_name=field_name)
+    in_base = _anchored_path_text(value, _default_roots_base(), field_name=field_name)
+    if os.path.lexists(in_working_directory):
+        return _contained_read_path(in_working_directory, field_name=field_name)
+    if not os.path.lexists(in_base):
+        with suppress(PathPolicyError):
+            return _contained_read_path(in_working_directory, field_name=field_name)
+    return _contained_read_path(in_base, field_name=field_name)
+
+
+def _contained_read_path(value: str, *, field_name: str) -> Path:
+    """Validate one absolute path against the allowlisted read roots."""
     return _validate_contained_path(
         value,
         field_name=field_name,
@@ -253,11 +281,8 @@ def validate_local_read_path(value: str, *, field_name: str = "path") -> Path:
 
 def validate_runtime_path(value: str, *, field_name: str = "path") -> Path:
     """Validate destructive runtime paths against allowlisted roots."""
-    path = Path(value)
-    if not path.is_absolute():
-        value = str(runtime_home() / path)
     return _validate_contained_path(
-        value,
+        _anchored_path_text(value, runtime_home(), field_name=field_name),
         field_name=field_name,
         roots=allowed_runtime_roots(),
         label="runtime roots",

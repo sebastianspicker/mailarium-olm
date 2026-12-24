@@ -12,7 +12,10 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+
+from .limits import MAX_TOP_K
 
 logger = logging.getLogger(__name__)
 
@@ -95,35 +98,58 @@ def get_session(scan_id: str, *, auto_create: bool = True) -> ScanSession | None
         return session
 
 
-def _extract_uid(result: object) -> str | None:
+def extract_uid(result: object) -> str | None:
     """Extract UID from a SearchResult object or a dict."""
     if hasattr(result, "metadata"):
         return result.metadata.get("uid")
     if isinstance(result, dict):
-        return result.get("uid")
+        return result.get("uid") or (result.get("metadata") or {}).get("uid")
     return None
 
 
-def filter_seen(scan_id: str, results: list) -> tuple[list, dict]:
+def search_unseen(
+    scan_id: str | None, top_k: int, search: Callable[[int], list], *, skip_uid: str | None = None
+) -> tuple[list, dict | None]:
+    """Search deeper until ``top_k`` results are new to the scan or no more exist; without a scan, search once.
+
+    *search* takes the number of results to return. An email counts as seen once one of its rows was returned, so
+    its other rows that were found come along, and the list can be a little longer.
+    """
+    session = get_session(scan_id) if scan_id else None
+    limit = min(top_k + (len(session.seen_uids) if session else 0) + bool(skip_uid), max(top_k, MAX_TOP_K))
+    while True:
+        found = search(limit)
+        results = [result for result in found if not skip_uid or extract_uid(result) != skip_uid]
+        if not scan_id:
+            return results[:top_k], None
+        new, scan = filter_seen(scan_id, results, mark=False)
+        if len(new) >= top_k or len(found) < limit or limit >= MAX_TOP_K:
+            first = _first_emails(new, top_k)
+            return first, {**scan, "new_count": len(first)}
+        limit = min(limit * 2, MAX_TOP_K)
+
+
+def _first_emails(results: list, limit: int) -> list:
+    """Return the first ``limit`` results and the further rows of the same emails."""
+    uids = {extract_uid(result) for result in results[:limit]}
+    return results[:limit] + [result for result in results[limit:] if extract_uid(result) in uids]
+
+
+def filter_seen(scan_id: str, results: list, *, mark: bool = True) -> tuple[list, dict]:
     """Filter results, removing already-seen UIDs.
 
-    Returns ``(new_results, scan_metadata)``.  Adds all new UIDs to the
-    session's ``seen_uids`` set.  Thread-safe via per-session lock.
+    Returns ``(new_results, scan_metadata)``.  Several rows of one email in the same
+    call stay together.  Adds all new UIDs to the session's ``seen_uids`` set unless
+    ``mark`` is false.  Thread-safe via per-session lock.
     """
     session = get_session(scan_id)
     if session is None:  # pragma: no cover - auto_create=True guarantees this
         return [], {"scan_id": scan_id, "error": "session not found"}
     with session.lock:
-        new_results: list = []
-        excluded_count = 0
-        for r in results:
-            uid = _extract_uid(r)
-            if uid and uid in session.seen_uids:
-                excluded_count += 1
-            else:
-                new_results.append(r)
-                if uid:
-                    session.seen_uids.add(uid)
+        new_results = [r for r in results if extract_uid(r) not in session.seen_uids]
+        excluded_count = len(results) - len(new_results)
+        if mark:
+            session.seen_uids.update(uid for r in new_results if (uid := extract_uid(r)))
 
         scan_meta = {
             "scan_id": scan_id,
@@ -141,33 +167,21 @@ def flag_candidates(
     label: str,
     phase: int = 1,
     score: float = 0.0,
-) -> tuple[int, int]:
-    """Flag UIDs as candidates. Returns (newly_flagged, total_candidates).
+) -> tuple[int, int, int]:
+    """Flag UIDs as candidates; flagging one again replaces its label, phase, and score.
 
-    Thread-safe via per-session lock.
+    Returns (newly_flagged, updated, total_candidates). Thread-safe via per-session lock.
     """
     session = get_session(scan_id)
     if session is None:  # pragma: no cover - auto_create=True guarantees this
-        return 0, 0
+        return 0, 0, 0
     with session.lock:
-        added = 0
+        unique = set(uids)
+        updated = len(unique & session.candidates.keys())
         for uid in uids:
-            if uid not in session.candidates:
-                added += 1
-                session.candidates[uid] = CandidateInfo(
-                    label=label,
-                    phase=phase,
-                    score=score,
-                )
-            else:
-                logger.debug(
-                    "flag_candidates: UID %s already flagged in scan %s, skipping",
-                    uid,
-                    scan_id,
-                )
-            session.seen_uids.add(uid)
-        total = len(session.candidates)
-    return added, total
+            session.candidates[uid] = CandidateInfo(label=label, phase=phase, score=score)
+        session.seen_uids.update(unique)
+        return len(unique) - updated, updated, len(session.candidates)
 
 
 def get_candidates(

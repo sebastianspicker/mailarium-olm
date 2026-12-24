@@ -30,14 +30,13 @@ dependencies = [
     "numkong==7.8.6",
     "usearch==2.26.4",
     "torch==2.14.1",
-    "sentence-transformers==6.1.0",
-    "transformers==5.19.0",
+    "sentence-transformers==6.2.0",
+    "transformers==5.25.1",  # CVE-2026-145808 fixed in 5.25.0
     "mcp[cli]>=1.30.0,<2",  # CVE-2026-59951 fixed in 1.30.0; 2.x is a new major line
     "pydantic>=2.4.0",
     "lxml>=6.1.0",
     "networkx>=3.2",
     "pandas>=2.1.0",
-    "rank_bm25>=0.2.2",
     "jinja2>=3.1.6",
     "textstat>=0.7.0",
     "python-dotenv>=1.2.2",
@@ -93,6 +92,7 @@ dev = [
     "lxml-stubs>=0.5.0",
     "bandit>=1.7.10",
     "pip-audit>=2.8.0",
+    "rank_bm25>=0.2.2",  # Reference for the scores of the compact keyword index
 ]
 
 [project.scripts]

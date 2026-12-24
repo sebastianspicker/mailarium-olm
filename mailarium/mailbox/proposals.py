@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
@@ -87,6 +88,7 @@ class ProposalPolicy:
             folder_id,
             operation,
             target_identity,
+            target_change_key,
             normalized,
         )
         proposal = self.store.proposals.create_proposal(
@@ -112,7 +114,7 @@ class ProposalPolicy:
 
     def proposal(self, proposal_id: str) -> dict[str, Any]:
         """Return one proposal with decoded immutable target and parameter payloads."""
-        return _proposal_dict(self.store.proposals.get_proposal(proposal_id))
+        return _proposal_dict(self.store.proposals.shown_proposal(proposal_id))
 
     def approve(self, proposal_id: str) -> dict[str, Any]:
         """Approve as the trusted local human surface; no actor input is accepted."""
@@ -124,10 +126,53 @@ class ProposalPolicy:
             self.store.proposals.reject_proposal(proposal_id, actor_kind=ActorKind.HUMAN, detail={"reason": reason})
         )
 
+    def describe(self, proposal_id: str) -> dict[str, Any]:
+        """Name the message an action is about, in the words the approving person knows it by."""
+        proposal = self.store.proposals.get_proposal(proposal_id)
+        action = {"action": proposal.operation.replace("_", " ")}
+        if proposal.operation == "create_draft":
+            return {**action, **_draft_summary(proposal.parameters)}
+        action["folder"] = proposal.folder_id
+        action.update({f"new {key}": value for key, value in proposal.parameters.items()})
+        source = self.store.sources.active_source(proposal.account_id, proposal.folder_id, "ews", proposal.target_identity)
+        metadata = json.loads(str(source["metadata_json"] or "{}")) if source is not None else {}
+        created_by = metadata.get("proposal_id")
+        if created_by:
+            message = _draft_summary(self.store.proposals.get_proposal(created_by).parameters)
+        else:
+            message = _message_summary(
+                self.store.sources.target_message(proposal.account_id, proposal.target_identity),
+                with_text=proposal.operation == "send_item",
+            )
+        # An approved update is newer than both the original draft and the last synchronized copy.
+        changed = metadata.get("changed_content") or {}
+        return {**action, **message, **{_SHOWN_FIELDS[key]: value for key, value in changed.items()}}
+
+    def expire_stale_claim(self, proposal_id: str) -> dict[str, Any]:
+        """Return one proposal after turning an execution whose lease ran out into an uncertain one."""
+        return _proposal_dict(self.store.proposals.expire_stale_claim(proposal_id))
+
+    def _restore_draft_key(self, proposal: Any) -> None:
+        """Let an unsent draft be proposed again: tagging it for its proposal had changed its key."""
+        change_key = str(self.store.proposals.last_attempt_detail(proposal.proposal_id).get("draft_change_key") or "")
+        source = self.store.sources.active_source(proposal.account_id, proposal.folder_id, "ews", proposal.target_identity)
+        if change_key and source is not None:
+            self.store.sources.record_remote_identity_change(
+                account_id=proposal.account_id,
+                source="ews",
+                old_remote_item_id=proposal.target_identity,
+                new_remote_item_id=proposal.target_identity,
+                new_change_key=change_key,
+                destination_folder_id=str(source["folder_id"]),
+            )
+
     def resolve(self, proposal_id: str, *, executed: bool, note: str) -> dict[str, Any]:
         """Close an uncertain proposal as the trusted local human after checking the mailbox."""
         if len(note) > _MAX_RESOLUTION_NOTE_CHARS:
             raise ValueError(f"resolution note must be at most {_MAX_RESOLUTION_NOTE_CHARS} characters")
+        proposal = self.store.proposals.expire_stale_claim(proposal_id)
+        if not executed and proposal.state == ProposalState.UNCERTAIN:
+            self._restore_draft_key(proposal)
         reason = "operator_verified_executed" if executed else "operator_verified_not_executed"
         return _proposal_dict(
             self.store.proposals.resolve_uncertain_by_operator(
@@ -138,18 +183,44 @@ class ProposalPolicy:
         )
 
 
+_SHOWN_FIELDS = {"subject": "subject", "recipients": "to", "body_text": "text"}
+
+
+def _message_summary(message: Mapping[str, Any] | None, *, with_text: bool) -> dict[str, Any]:
+    if message is None:
+        return {"message": "not in the archive; check it in the mailbox before you approve"}
+    sender = f"{message['sender_name']} <{message['sender_email']}>".strip()
+    summary = {"subject": message["subject"], "from": sender, "to": message["to"], "date": message["date"]}
+    summary.update({kind: message[kind] for kind in ("cc", "bcc") if message[kind]})
+    if with_text:
+        summary["text"] = message["body_text"]
+        if message["attachments"]:
+            summary["attachments"] = message["attachments"]
+    return summary
+
+
+def _draft_summary(parameters: Mapping[str, Any]) -> dict[str, Any]:
+    return {"subject": parameters["subject"], "to": parameters["recipients"], "text": parameters["body_text"]}
+
+
 def _validated_proposal_folder(
     store: MailboxRepository,
     account_id: str,
     folder_id: str,
     operation: str,
     target_identity: str,
+    target_change_key: str,
     parameters: Mapping[str, Any],
 ) -> str:
     if operation == "create_draft":
         store.accounts.set_folders(account_id, {"drafts": "drafts"}, source="ews", selected=False)
         return "drafts"
     _validate_existing_proposal_folder(store, account_id, folder_id, operation, target_identity, parameters)
+    source = store.sources.active_source(account_id, folder_id, "ews", target_identity)
+    if source is None or str(source["change_key"]) != target_change_key:
+        raise ValueError(
+            "The target is not the current version of a synchronized message in this folder; synchronize and propose again."
+        )
     return folder_id
 
 

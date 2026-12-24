@@ -7,10 +7,13 @@ import sqlite3
 
 from mailarium.model import Message
 from mailarium.model.body_normalization import BODY_NORMALIZATION_VERSION
+from mailarium.model.message import MISSING_SUBJECT
 
 from ..locking import ArchiveRepository, archive_repository
 from ..session import ArchiveSession
 from .attachments import AttachmentRepository
+from .custody import CustodyRepository
+from .evidence import EvidenceRepository
 from .message_enrichment import backfill_header_threads
 from .message_rows import (
     EMAIL_INSERT_OR_IGNORE_SQL,
@@ -35,6 +38,7 @@ class MessageRepository(ArchiveRepository):
     def __init__(self, session: ArchiveSession, *, attachments: AttachmentRepository) -> None:
         super().__init__(session)
         self._attachments = attachments
+        self._evidence = EvidenceRepository(session, custody=CustodyRepository(session))
 
     def stored_uids(self, uids: list[str]) -> set[str]:
         """Return the subset of UIDs that already have a canonical email row."""
@@ -194,9 +198,19 @@ class MessageRepository(ArchiveRepository):
         """Update decoded header fields for an existing email.
 
         Fixes MIME encoded-word subjects and sender names that were stored
-        without decoding during earlier ingestions.  Returns True if updated.
+        without decoding during earlier ingestions.  A subject or sender that
+        this copy of the message lacks stays as stored.  Returns True if updated.
         Pass ``commit=False`` to defer the commit.
         """
+        stored = self.conn.execute(
+            "SELECT subject, base_subject, email_type, sender_name, sender_email FROM emails WHERE uid = ?", (uid,)
+        ).fetchone()
+        if stored is None:
+            return False
+        if subject in ("", MISSING_SUBJECT) and stored["subject"]:
+            subject, base_subject, email_type = stored["subject"], stored["base_subject"], stored["email_type"]
+        if not sender_email:
+            sender_name, sender_email = sender_name or stored["sender_name"], stored["sender_email"]
         cur = self.conn.execute(
             """UPDATE emails
                SET subject = ?, sender_name = ?, sender_email = ?,
@@ -219,8 +233,9 @@ class MessageRepository(ArchiveRepository):
         cur = self.conn.cursor()
         if not update_v7_email_row(cur, email):
             return False
-        replace_v7_categories(cur, email)
-        replace_v7_attachments(cur, email, self._attachments.attachments_for_email(email.uid))
+        if getattr(email, "categories", None):
+            replace_v7_categories(cur, email)
+        replace_v7_attachments(cur, email, self._attachments.attachments_for_email(email.uid), keep_unlisted=True)
         if commit:
             self.conn.commit()
         return True
@@ -237,10 +252,44 @@ class MessageRepository(ArchiveRepository):
             self.conn.commit()
         return linked
 
-    def refresh_mailbox_message(self, email: Message, content_hash: str | None, *, commit: bool = True) -> None:
+    def _stored_sender(self, uid: str) -> tuple[str, str]:
+        row = self.conn.execute("SELECT sender_name,sender_email FROM emails WHERE uid=?", (uid,)).fetchone()
+        return (str(row["sender_name"] or ""), str(row["sender_email"] or "")) if row is not None else ("", "")
+
+    def quotable_texts(self, uid: str) -> tuple[str, ...]:
+        """Return the stored texts of a message in which an evidence quote may be found."""
+        row = self.conn.execute(
+            "SELECT subject,body_text,forensic_body_text,raw_body_text FROM emails WHERE uid=?", (uid,)
+        ).fetchone()
+        return tuple(str(value or "") for value in row) if row is not None else ()
+
+    def _refresh_mailbox_body(self, email: Message, content_hash: str | None) -> None:
+        self.update_body_text(
+            email.uid,
+            email.clean_body,
+            email.body_html,
+            normalized_body_source=email.clean_body_source,
+            body_normalization_version=email.body_normalization_version,
+            body_kind=email.body_kind,
+            body_empty_reason=email.body_empty_reason,
+            recovery_strategy=email.recovery_strategy,
+            recovery_confidence=email.recovery_confidence,
+            commit=False,
+        )
+        self.conn.execute(
+            "UPDATE emails SET body_length=?,content_sha256=? WHERE uid=?", (len(email.clean_body), content_hash, email.uid)
+        )
+        replace_mailbox_body_evidence(self.conn, email)
+
+    def refresh_mailbox_message(
+        self, email: Message, content_hash: str | None, *, keep_body: bool = False, commit: bool = True
+    ) -> None:
         """Refresh mutable mailbox content, envelope, segments, and recipients as one unit of work.
 
-        Canonical evidence rows are preserved.  With ``commit=True`` the
+        Fields a mailbox source does not supply (thread topic, references, meeting and link data) and names it leaves
+        out keep their stored value; ``keep_body`` also keeps the body with everything derived from it.
+        Canonical evidence rows are preserved; when the subject or body changed, their quotes are checked again.
+        With ``commit=True`` the
         refresh runs in its own ``BEGIN IMMEDIATE`` transaction and rolls back
         on failure. Pass ``commit=False`` when the caller already owns the
         surrounding transaction.
@@ -248,34 +297,30 @@ class MessageRepository(ArchiveRepository):
         if commit:
             self.conn.execute("BEGIN IMMEDIATE")
         try:
-            self.update_body_text(
-                email.uid,
-                email.clean_body,
-                email.body_html,
-                normalized_body_source=email.clean_body_source,
-                body_normalization_version=email.body_normalization_version,
-                body_kind=email.body_kind,
-                body_empty_reason=email.body_empty_reason,
-                recovery_strategy=email.recovery_strategy,
-                recovery_confidence=email.recovery_confidence,
-                commit=False,
-            )
+            previous_texts = self.quotable_texts(email.uid)
+            if not keep_body:
+                self._refresh_mailbox_body(email, content_hash)
+            sender_name, sender_email = self._stored_sender(email.uid)
             self.update_headers(
                 email.uid,
                 email.subject,
-                email.sender_name,
-                email.sender_email,
+                email.sender_name or sender_name,
+                email.sender_email or sender_email,
                 email.base_subject,
                 email.email_type,
                 commit=False,
             )
-            replace_mailbox_body_evidence(self.conn, email)
             self.conn.execute(
-                "UPDATE emails SET date=?,folder=?,priority=?,is_read=?,body_length=?,content_sha256=? WHERE uid=?",
-                (email.date, email.folder, email.priority, int(email.is_read), len(email.clean_body), content_hash, email.uid),
+                "UPDATE emails SET date=?,folder=?,priority=?,is_read=? WHERE uid=?",
+                (email.date, email.folder, email.priority, int(email.is_read), email.uid),
             )
-            self.update_v7_metadata(email, commit=False)
+            cur = self.conn.cursor()
+            cur.execute("UPDATE emails SET categories=? WHERE uid=?", (json.dumps(email.categories or []), email.uid))
+            replace_v7_categories(cur, email)
+            replace_v7_attachments(cur, email, self._attachments.attachments_for_email(email.uid), keep_unlisted=False)
             replace_mailbox_recipients(self.conn, email)
+            if self.quotable_texts(email.uid) != previous_texts:
+                self._evidence.recheck_message(email.uid)
             if commit:
                 self.conn.commit()
         except Exception:

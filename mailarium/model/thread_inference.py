@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 
 from .message import Message
+
+_PARENT_WINDOW_HOURS = 24 * 30
 
 
 @dataclass(frozen=True)
@@ -102,7 +104,7 @@ def _date_signal(email: Message, candidate: Message) -> tuple[float, list[str]] 
     hours = (child - parent).total_seconds() / 3600
     if hours <= 72:
         return 0.10, ["recent_date"]
-    return (0.05, ["date_window"]) if hours <= 24 * 30 else None
+    return (0.05, ["date_window"]) if hours <= _PARENT_WINDOW_HOURS else None
 
 
 def _subject_signal(email: Message, candidate: Message) -> tuple[float, list[str]]:
@@ -166,7 +168,7 @@ def _snippet_signal(email: Message, candidate: Message) -> tuple[float, list[str
 
 def infer_parent_candidate(email: Message, candidate_messages: Sequence[Message]) -> InferredThreadMatch | None:
     """Infer a likely parent without mutating canonical thread fields."""
-    if _is_ineligible_for_inference(email):
+    if is_ineligible_for_inference(email):
         return None
 
     best_candidate = _best_unambiguous_candidate(_scored_parent_candidates(email, candidate_messages))
@@ -182,7 +184,19 @@ def infer_parent_candidate(email: Message, candidate_messages: Sequence[Message]
     )
 
 
-def _is_ineligible_for_inference(email: Message) -> bool:
+def earliest_parent_date(email: Message) -> str:
+    """Return an ISO date before which no message can be the parent, or '' without a usable date.
+
+    Two extra days cover stored dates whose text carries a UTC offset.
+    """
+    child = _parse_dt(getattr(email, "date", "") or "")
+    try:
+        return (child - timedelta(hours=_PARENT_WINDOW_HOURS, days=2)).isoformat() if child else ""
+    except OverflowError:
+        return ""
+
+
+def is_ineligible_for_inference(email: Message) -> bool:
     """Return whether canonical headers or type make inference unnecessary."""
     return (
         bool(getattr(email, "in_reply_to", "") or getattr(email, "references", []))
@@ -208,7 +222,7 @@ def _best_unambiguous_candidate(
 
 def _inferred_thread_id(email: Message) -> str:
     """Choose the inferred thread identifier using the established fallback order."""
-    return getattr(email, "conversation_id", "") or getattr(email, "thread_topic", "") or getattr(email, "uid", "")
+    return getattr(email, "inferred_thread_id", "") or getattr(email, "conversation_id", "") or getattr(email, "uid", "")
 
 
 def _scored_parent_candidates(email: Message, candidates: Sequence[Message]) -> list[tuple[float, list[str], Message]]:

@@ -5,12 +5,23 @@ from __future__ import annotations
 import logging
 import math
 import re
-import threading
+from array import array
+from collections import Counter
+from collections.abc import Iterable, Iterator, Set
+from functools import lru_cache
 from typing import Any
 
+import numpy as np
+
+from .inverted_index import InvertedIndex, best_documents
 from .query_planning import _ASCII_FALLBACK_MAP
 
 logger = logging.getLogger(__name__)
+
+# Okapi parameters: term-frequency saturation, length normalization, and the floor for negative idf values.
+_K1 = 1.5
+_B = 0.75
+_EPSILON = 0.25
 
 _GERMAN_COMPOUND_MAP: dict[str, tuple[str, ...]] = {
     "stufenvorweggewährung": ("stufen", "vorweg", "gewaehrung"),
@@ -28,11 +39,12 @@ def _tokenize(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower(), flags=re.UNICODE)
 
 
-def _morph_variants(token: str) -> list[str]:
-    """Return conservative lemma/decompound variants for German retrieval."""
+@lru_cache(maxsize=65_536)
+def _morph_variants(token: str) -> tuple[str, ...]:
+    """Return conservative, distinct lemma/decompound variants for German retrieval."""
     lowered = str(token or "").strip().lower()
     if not lowered:
-        return []
+        return ()
     variants: list[str] = []
     ascii_variant = lowered.translate(_ASCII_FALLBACK_MAP)
     if ascii_variant != lowered:
@@ -46,26 +58,69 @@ def _morph_variants(token: str) -> list[str]:
         if len(lowered) > len(suffix) + 4 and lowered.endswith(suffix):
             variants.append(lowered[: -len(suffix)])
             break
-    return [item for item in variants if item and item != lowered]
+    return tuple(dict.fromkeys(item for item in variants if item and item != lowered))
 
 
 def _tokenize_with_morphology(text: str) -> list[str]:
-    """Tokenize and append morphology-aware sparse variants."""
-    base_tokens = _tokenize(text)
-    if not base_tokens:
-        return []
+    """Tokenize and append the distinct morphology variants of every occurrence, so repeated terms keep their weight."""
     merged: list[str] = []
-    seen: set[str] = set()
-    for token in base_tokens:
-        if token not in seen:
-            merged.append(token)
-            seen.add(token)
-        for variant in _morph_variants(token):
-            if variant in seen:
-                continue
-            merged.append(variant)
-            seen.add(variant)
+    for token in _tokenize(text):
+        merged.append(token)
+        merged.extend(_morph_variants(token))
     return merged
+
+
+class _BM25Corpus:
+    """One immutable corpus snapshot scored with the Okapi formula and idf floor of the ``rank_bm25`` package."""
+
+    def __init__(self, documents: Iterable[tuple[str, str]]) -> None:
+        """Tokenize ``(chunk_id, text)`` pairs into compact postings and term statistics."""
+        self.chunk_ids: list[str] = []
+        lengths = array("i")
+
+        def term_counts() -> Iterator[Counter[str]]:
+            for chunk_id, text in documents:
+                tokens = _tokenize_with_morphology(text)
+                self.chunk_ids.append(chunk_id)
+                lengths.append(len(tokens))
+                yield Counter(tokens)
+
+        self.index: InvertedIndex[str] = InvertedIndex(term_counts(), integral=True)
+        self.token_count = sum(lengths)
+        average_length = self.token_count / len(lengths) if self.token_count else 1.0
+        self._length_norm = _K1 * (1 - _B + _B * np.asarray(lengths) / average_length)
+        self._idf = _inverse_document_frequencies(self.index.document_frequencies(), len(lengths))
+
+    def scores(self, terms: list[str]) -> np.ndarray:
+        """Return every document's BM25 score for the query terms."""
+        scores = np.zeros(len(self.chunk_ids))
+        for term in terms:
+            if (entry := self.index.postings(term)) is not None:
+                position, documents, counts = entry
+                scores[documents] += self._idf[position] * (counts * (_K1 + 1) / (counts + self._length_norm[documents]))
+        return scores
+
+    def overlaps(self, terms: set[str]) -> np.ndarray:
+        """Return how many of the query terms each document contains."""
+        overlaps = np.zeros(len(self.chunk_ids), dtype=np.int64)
+        for term in terms:
+            if (entry := self.index.postings(term)) is not None:
+                overlaps[entry[1]] += 1
+        return overlaps
+
+
+def _inverse_document_frequencies(frequencies: list[int], document_count: int) -> list[float]:
+    """Return each term's idf, replacing negative values by a share of the average."""
+    by_frequency = {count: math.log(document_count - count + 0.5) - math.log(count + 0.5) for count in sorted(set(frequencies))}
+    idf = [by_frequency[count] for count in frequencies]
+    if not idf:
+        return idf
+    # A plain running total keeps the floor identical to rank_bm25; sum() would round differently.
+    total = 0.0
+    for value in idf:
+        total += value
+    floor = _EPSILON * (total / len(idf))
+    return [floor if value < 0 else value for value in idf]
 
 
 class BM25Index:
@@ -73,49 +128,18 @@ class BM25Index:
 
     Provides complementary keyword-based retrieval for hybrid search.
     The index is built lazily on first query and cached in memory.
-    Rebuilds tokenize into locals and publish the snapshot in one swap under a
-    lock, so concurrent searches never see an index from one corpus with ids
+    Rebuilds prepare a new corpus snapshot and publish it in one assignment,
+    so concurrent searches never see an index from one corpus with ids
     from another.
     """
 
     def __init__(self) -> None:
-        self._index = None
-        self._chunk_ids: list[str] = []
-        self._built = False
-        self._token_path_stats: dict[str, int] = {}
-        self._morph_token_sets: list[set[str]] = []
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def _rank_indices(
-        *,
-        scores: Any,
-        token_sets: list[set[str]],
-        query_tokens: list[str],
-        top_k: int,
-    ) -> list[tuple[int, float]]:
-        """Rank indices in the normalized form consumed by the sparse index."""
-        indexed_scores = [(i, float(score)) for i, score in enumerate(scores) if float(score) > 0]
-        indexed_scores.sort(key=lambda item: item[1], reverse=True)
-        if indexed_scores:
-            return indexed_scores[:top_k]
-
-        query_set = {token for token in query_tokens if token}
-        if not query_set or not token_sets:
-            return []
-        overlap_scores: list[tuple[int, float]] = []
-        for i, doc_tokens in enumerate(token_sets):
-            overlap = len(query_set.intersection(doc_tokens))
-            if overlap <= 0:
-                continue
-            overlap_scores.append((i, overlap * 1e-6))
-        overlap_scores.sort(key=lambda item: item[1], reverse=True)
-        return overlap_scores[:top_k]
+        self._corpus: _BM25Corpus | None = None
 
     @property
     def is_built(self) -> bool:
         """Return whether BM25 statistics have been built for the indexed corpus."""
-        return self._built
+        return self._corpus is not None
 
     def build_from_documents(self, chunk_ids: list[str], documents: list[str]) -> None:
         """Build the BM25 index from pre-fetched documents.
@@ -124,50 +148,16 @@ class BM25Index:
             chunk_ids: Parallel list of chunk IDs.
             documents: Parallel list of document texts.
         """
-        index = None
-        token_sets: list[set[str]] = []
-        stats: dict[str, int] = {}
-        if chunk_ids:
-            from rank_bm25 import BM25Okapi
-
-            tokenized = [_tokenize_with_morphology(doc) for doc in documents]
-            index = BM25Okapi(tokenized)
-            token_sets = [set(tokens) for tokens in tokenized]
-            stats = {"morph_token_count": int(sum(len(tokens) for tokens in tokenized)), "doc_count": len(chunk_ids)}
-        with self._lock:
-            self._index = index
-            self._chunk_ids = list(chunk_ids)
-            self._morph_token_sets = token_sets
-            self._token_path_stats = stats
-            self._built = True
-        logger.info("BM25 index built with %d documents", len(chunk_ids))
+        self._build(zip(chunk_ids, documents, strict=True))
 
     def build_from_collection(self, collection: Any) -> None:
-        """Build the BM25 index from a USearch vector index collection.
+        """Build the BM25 index from a USearch vector index collection, holding one page of texts at a time."""
+        self._build(_collection_documents(collection))
 
-        Fetches all documents from the collection and tokenizes them.
-        """
-        total = collection.count()
-        batch_size = 5000
-        all_ids: list[str] = []
-        all_docs: list[str] = []
-
-        for offset in range(0, total, batch_size):
-            result = collection.get(
-                limit=batch_size,
-                offset=offset,
-                include=["documents"],
-            )
-            ids = result.get("ids", [])
-            docs = result.get("documents", [])
-            all_ids.extend(ids)
-            all_docs.extend([d or "" for d in docs] if docs else [""] * len(ids))
-
-        self.build_from_documents(all_ids, all_docs)
-
-    def _snapshot(self) -> tuple[Any, list[str], list[set[str]], dict[str, int]]:
-        with self._lock:
-            return self._index, self._chunk_ids, self._morph_token_sets, self._token_path_stats
+    def _build(self, documents: Iterable[tuple[str, str]]) -> None:
+        corpus = _BM25Corpus(documents)
+        self._corpus = corpus
+        logger.info("BM25 index built with %d documents", len(corpus.chunk_ids))
 
     def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
         """Search the BM25 index.
@@ -182,24 +172,27 @@ class BM25Index:
         rows, _diagnostics = self.search_with_diagnostics(query, top_k=top_k)
         return rows
 
-    def search_with_diagnostics(self, query: str, top_k: int = 10) -> tuple[list[tuple[str, float]], dict[str, Any]]:
-        """Search BM25 and report raw-vs-morphology diagnostics for the returned hits."""
-        index, chunk_ids, token_sets, stats = self._snapshot()
-        if index is None or not chunk_ids:
+    def search_with_diagnostics(
+        self, query: str, top_k: int = 10, *, allowed_ids: Set[str] | None = None
+    ) -> tuple[list[tuple[str, float]], dict[str, Any]]:
+        """Search BM25, optionally among ``allowed_ids`` only, and report raw-vs-morphology diagnostics for the hits."""
+        corpus = self._corpus
+        if corpus is None or not corpus.chunk_ids:
             return [], {"status": "empty_index"}
         if top_k <= 0:
             return [], {"status": "invalid_top_k"}
 
         raw_tokens = _tokenize(query)
-        morph_tokens = _tokenize_with_morphology(query)
+        morph_tokens = list(dict.fromkeys(_tokenize_with_morphology(query)))
         if not morph_tokens:
             return [], {"status": "empty_query"}
-        ranked = self._rank_indices(
-            scores=index.get_scores(morph_tokens), token_sets=token_sets, query_tokens=morph_tokens, top_k=top_k
-        )
-        # Raw tokens are a subset of each document's morph tokens, so raw matches are checked on the hits only.
-        raw_set = set(raw_tokens)
-        raw_hit_count = sum(1 for i, _score in ranked if raw_set & token_sets[i])
+        scores = corpus.scores(morph_tokens)
+        if not (scores > 0).any():
+            scores = corpus.overlaps(set(morph_tokens)) * 1e-6
+        ranked = best_documents(scores, top_k, corpus.chunk_ids, allowed_ids)
+        # Raw tokens are a subset of each document's morph tokens, so raw matches are read from the same postings.
+        raw_overlaps = corpus.overlaps(set(raw_tokens))
+        raw_hit_count = sum(1 for i, _score in ranked if raw_overlaps[i])
         diagnostics = {
             "status": "ok",
             "raw_query_tokens": raw_tokens,
@@ -207,9 +200,17 @@ class BM25Index:
             "raw_hit_count": raw_hit_count,
             "morph_hit_count": len(ranked),
             "morph_only_hit_count": len(ranked) - raw_hit_count,
-            "token_path_stats": dict(stats),
+            "token_path_stats": {"morph_token_count": corpus.token_count, "doc_count": len(corpus.chunk_ids)},
         }
-        return [(chunk_ids[i], score) for i, score in ranked], diagnostics
+        return [(corpus.chunk_ids[i], score) for i, score in ranked], diagnostics
+
+
+def _collection_documents(collection: Any, page_size: int = 5000) -> Iterator[tuple[str, str]]:
+    """Yield every chunk ID and text of the collection page by page."""
+    after = 0
+    while rows := collection.rows_after(after, page_size, column="document"):
+        yield from ((str(row["chunk_id"]), str(row["document"] or "")) for row in rows)
+        after = int(rows[-1]["vector_id"])
 
 
 def reciprocal_rank_fusion(

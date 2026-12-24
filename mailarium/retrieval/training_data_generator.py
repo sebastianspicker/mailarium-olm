@@ -20,7 +20,13 @@ if TYPE_CHECKING:
 
 from mailarium.platform.repo_paths import validate_new_output_path
 
+from .models import SearchResult
+
 logger = logging.getLogger(__name__)
+
+# One long thread must not crowd out the others: it has a quadratic number of pairs.
+_MAX_PAIRS_PER_THREAD = 50
+_NEGATIVE_DRAWS = 20
 
 
 class TrainingDataGenerator:
@@ -49,33 +55,27 @@ class TrainingDataGenerator:
             return []
 
         triplets: list[dict[str, str]] = []
+        conversations = list(threads)
+        self._rng.shuffle(conversations)
+        for conv_id in conversations:
+            for query_email, pos_email in self._thread_pairs(threads[conv_id]):
+                triplet = self._build_triplet(
+                    query_email,
+                    pos_email,
+                    conv_id,
+                    sender_index,
+                    all_emails,
+                    max_query_len,
+                    max_passage_len,
+                )
+                if triplet is None:
+                    continue
+                triplets.append(triplet)
 
-        for conv_id, emails in threads.items():
-            if len(emails) < 2:
-                continue
-
-            # For each pair in thread, create a triplet
-            for i, query_email in enumerate(emails):
-                for j, pos_email in enumerate(emails):
-                    if i == j:
-                        continue
-                    triplet = self._build_triplet(
-                        query_email,
-                        pos_email,
-                        conv_id,
-                        sender_index,
-                        all_emails,
-                        max_query_len,
-                        max_passage_len,
-                    )
-                    if triplet is None:
-                        continue
-                    triplets.append(triplet)
-
-                    if len(triplets) >= max_triplets:
-                        logger.info("Generated %d triplets (max reached)", len(triplets))
-                        self._rng.shuffle(triplets)
-                        return triplets
+                if len(triplets) >= max_triplets:
+                    logger.info("Generated %d triplets (max reached)", len(triplets))
+                    self._rng.shuffle(triplets)
+                    return triplets
 
         self._rng.shuffle(triplets)
         logger.info("Generated %d contrastive triplets", len(triplets))
@@ -110,9 +110,8 @@ class TrainingDataGenerator:
         Returns:
             {"output_path": str, "triplet_count": int}
         """
-        triplets = self.generate_triplets(max_triplets=max_triplets, **kwargs)
-
         output = validate_new_output_path(output_path)
+        triplets = self.generate_triplets(max_triplets=max_triplets, **kwargs)
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("w", encoding="utf-8") as f:
             for t in triplets:
@@ -121,29 +120,43 @@ class TrainingDataGenerator:
         return {"output_path": output_path, "triplet_count": len(triplets)}
 
     def _load_email_data(self, min_thread_size: int) -> tuple[dict[str, list[dict]], dict[str, list[dict]], list[dict]]:
-        """Scan emails once to build eligible threads, sender groups, and the full negative pool.
+        """Scan visible emails once to build eligible threads, sender groups, and the full negative pool.
 
         Returns (threads, sender_index, all_emails) - replaces three separate full-table scans.
+        Both negative pools hold only emails with a body.
         """
         threads: dict[str, list[dict]] = {}
         sender_index: dict[str, list[dict]] = {}
         all_emails: list[dict] = []
 
-        for email in self._db.queries.training_email_rows():
-            all_emails.append(email)
-
-            sender = (email.get("sender_email") or "").lower()
-            if sender:
-                sender_index.setdefault(sender, []).append(email)
+        rows = [SearchResult(chunk_id="", text="", metadata=row, distance=0.0) for row in self._db.queries.training_email_rows()]
+        for result in self._db.visibility.active_results(rows):
+            email = result.metadata
+            if (email["body_text"] or "").strip():
+                all_emails.append(email)
+                sender = (email.get("sender_email") or "").lower()
+                if sender:
+                    sender_index.setdefault(sender, []).append(email)
 
             conv_id = email.get("conversation_id")
             if conv_id:
                 threads.setdefault(conv_id, []).append(email)
 
         # Filter to threads with enough emails
-        threads = {k: v for k, v in threads.items() if len(v) >= min_thread_size}
+        threads = {k: v for k, v in threads.items() if len(v) >= max(min_thread_size, 2)}
 
         return threads, sender_index, all_emails
+
+    def _thread_pairs(self, emails: list[dict]) -> list[tuple[dict, dict]]:
+        """Return the ordered pairs of one thread, sampled when a long thread has more than its share."""
+        others = len(emails) - 1
+        total = len(emails) * others
+        chosen = range(total) if total <= _MAX_PAIRS_PER_THREAD else self._rng.sample(range(total), _MAX_PAIRS_PER_THREAD)
+        pairs: list[tuple[dict, dict]] = []
+        for number in chosen:
+            first, second = divmod(number, others)
+            pairs.append((emails[first], emails[second + (second >= first)]))
+        return pairs
 
     def _find_negative(
         self,
@@ -158,18 +171,21 @@ class TrainingDataGenerator:
         Tries hard negative first (same sender, different thread), then random.
         """
         sender = (query_email.get("sender_email") or "").lower()
+        negative = self._draw_negative(sender_index.get(sender, []), query_conv_id) or self._draw_negative(
+            all_emails, query_conv_id
+        )
+        return _truncate(negative["body_text"], max_len) if negative else None
 
-        hard_candidates = _negative_candidates(sender_index.get(sender, []), query_conv_id)
-        candidates = hard_candidates or _negative_candidates(all_emails, query_conv_id)
-        if not candidates:
+    def _draw_negative(self, emails: list[dict], conversation_id: str) -> dict | None:
+        """Draw an email from another conversation, scanning the list only when random draws keep missing."""
+        if not emails:
             return None
-        negative = self._rng.choice(candidates)
-        return _truncate(negative["body_text"] or negative["subject"] or "", max_len)
-
-
-def _negative_candidates(emails: list[dict], conversation_id: str) -> list[dict]:
-    """Keep non-empty emails from conversations other than the query thread."""
-    return [email for email in emails if email["conversation_id"] != conversation_id and (email["body_text"] or "").strip()]
+        for _ in range(_NEGATIVE_DRAWS):
+            email = self._rng.choice(emails)
+            if email["conversation_id"] != conversation_id:
+                return email
+        candidates = [email for email in emails if email["conversation_id"] != conversation_id]
+        return self._rng.choice(candidates) if candidates else None
 
 
 def _truncate(text: str, max_len: int) -> str:

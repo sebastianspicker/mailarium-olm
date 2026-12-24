@@ -104,6 +104,8 @@ done < <(
 		-not -path "./data/*" \
 		-not -path "./.venv/*" \
 		-not -path "./private/*" \
+		-not -path "./.cache/*" \
+		-not -path "./.agents/*" \
 		-not -path "./.claude/*"
 )
 

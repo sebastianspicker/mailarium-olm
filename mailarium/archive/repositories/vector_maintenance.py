@@ -41,5 +41,7 @@ class VectorMaintenanceRepository(ArchiveRepository):
                       last_error = '',
                       updated_at = datetime('now')"""
         )
+        # Resuming an earlier ingest would skip the messages whose vectors were just removed.
+        self.conn.execute("DELETE FROM ingest_checkpoints")
         self.conn.commit()
         return {"dense_vectors": vector_count, "sparse_vectors": sparse_count}

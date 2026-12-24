@@ -191,7 +191,7 @@ uv run python scripts/verify.py pr
 uv run python scripts/verify.py release
 ```
 
-`fast` runs lock, lint, format, and architecture checks. `pr` adds
+`fast` runs lock, lint, format, architecture, and static demo checks. `pr` adds
 typing, offline and
 native ingestion smokes, a core-workflow smoke, security analysis, dependency audit, and privacy
 scanning. `package` covers the Streamlit smoke, build, artifact inspection,

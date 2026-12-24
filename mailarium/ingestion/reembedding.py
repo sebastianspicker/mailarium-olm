@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from mailarium.platform.settings import get_settings
-
-from .maintenance import _delete_chunk_ids
+from .maintenance import _delete_chunk_ids, _maintenance_sqlite_path
+from .stored_chunks import stored_attachment_chunks, stored_message_chunks
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
+
+_LEDGER_BATCH_SIZE = 500
 
 
 def reembed(
@@ -25,13 +25,10 @@ def reembed(
     from mailarium.archive import open_archive_database
     from mailarium.retrieval.embedder import EmailEmbedder
 
-    from .chunker import _chunk_forensic_email_surface, chunk_email
-
     if batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
 
-    settings = get_settings()
-    resolved_sqlite = sqlite_path or settings.sqlite_path
+    resolved_sqlite = _maintenance_sqlite_path(sqlite_path)
     email_db = open_archive_database(resolved_sqlite)
     try:
         embedder = EmailEmbedder(
@@ -54,40 +51,42 @@ def reembed(
                 uid = chunk_id.split("__", 1)[0]
                 body_chunk_ids_by_uid.setdefault(uid, []).append(chunk_id)
 
-            for uid in sorted(all_uids):
-                email_dict = email_db.queries.get_email_for_reembed(uid)
-                if email_dict is None:
-                    attachment_only = _attachment_only_reembed(email_db, uid, body_chunk_ids_by_uid.get(uid, []))
-                    if attachment_only is None:
-                        progress.skipped_no_body += 1
+            with embedder.defer_checkpoints():
+                for uid in sorted(all_uids):
+                    if len(progress.completed_uids) >= _LEDGER_BATCH_SIZE:
+                        _record_completed_vectors(email_db, progress)
+                    email_dict = email_db.queries.get_email_for_reembed(uid)
+                    if email_dict is None:
+                        attachment_only = _attachment_only_reembed(email_db, uid, body_chunk_ids_by_uid.get(uid, []))
+                        if attachment_only is None:
+                            progress.skipped_no_body += 1
+                            progress.completed_uids.append(uid)
+                            continue
+                        chunks, old_ids = attachment_only
+                    else:
+                        chunks = stored_message_chunks(uid, email_dict)
+                        old_ids = body_chunk_ids_by_uid.get(uid, [])
+                    if resume and _body_vectors_are_current(
+                        chunks,
+                        old_ids,
+                        stored_body_rows,
+                        model_id=embedder.model_name,
+                        model_revision=embedder.settings.embedding_model_revision,
+                    ):
+                        progress.resumed += 1
+                        progress.completed_uids.append(uid)
                         continue
-                    chunks, old_ids = attachment_only
-                else:
-                    chunks = [
-                        *chunk_email(email_dict),
-                        *_chunk_forensic_email_surface(email_dict),
-                        *_stored_attachment_chunks(uid, email_dict),
-                    ]
-                    old_ids = body_chunk_ids_by_uid.get(uid, [])
-                if resume and _body_vectors_are_current(
-                    chunks,
-                    old_ids,
-                    stored_body_rows,
-                    model_id=embedder.model_name,
-                    model_revision=embedder.settings.embedding_model_revision,
-                ):
-                    progress.resumed += 1
-                    continue
-                _queue_reembed_email(
-                    email_db,
-                    embedder,
-                    progress,
-                    uid,
-                    chunks,
-                    old_ids,
-                    batch_size,
-                )
-            _flush_reembed_batch(email_db, embedder, progress, batch_size)
+                    _queue_reembed_email(
+                        email_db,
+                        embedder,
+                        progress,
+                        uid,
+                        chunks,
+                        old_ids,
+                        batch_size,
+                    )
+                _flush_reembed_batch(email_db, embedder, progress, batch_size)
+                _record_completed_vectors(email_db, progress)
 
             return {
                 "reembedded": progress.reembedded,
@@ -132,6 +131,7 @@ class _ReembedProgress:
     pending_chunks: list[Any]
     pending_counts: dict[str, int]
     active: dict[str, _PendingReembedEmail]
+    completed_uids: list[str]
     reembedded: int = 0
     chunks_deleted: int = 0
     chunks_added: int = 0
@@ -142,6 +142,7 @@ class _ReembedProgress:
         self.pending_chunks = []
         self.pending_counts = {}
         self.active = {}
+        self.completed_uids = []
 
 
 def _body_vectors_are_current(
@@ -169,53 +170,18 @@ def _body_vectors_are_current(
 
 def _attachment_only_reembed(email_db: ArchiveDatabase, uid: str, existing_ids: list[str]) -> tuple[list[Any], list[str]] | None:
     """Rebuild attachment-text chunks of an empty-body email, leaving any of its other vectors untouched."""
-    email_dict = email_db.queries.get_email_for_reembed(uid, require_body=False)
-    chunks = _stored_attachment_chunks(uid, email_dict) if email_dict is not None else []
+    chunks = stored_attachment_chunks(email_db, uid)
     old_ids = [chunk_id for chunk_id in existing_ids if "__att_" in chunk_id]
     if not chunks and not old_ids:
         return None
     return chunks, old_ids
 
 
-def _stored_attachment_chunks(uid: str, email_dict: dict[str, Any]) -> list[Any]:
-    """Rebuild ingest-identical attachment-text chunks from every stored attachment row that carries text."""
-    from mailarium.model.attachment_surfaces import primary_surface_payload
-
-    from .attachments.processing import _attachment_parent_metadata
-    from .chunker import chunk_attachment
-
-    parent_metadata = _attachment_parent_metadata(SimpleNamespace(uid=uid), email_dict)
-    chunks: list[Any] = []
-    for position, attachment in enumerate(email_dict.get("attachments") or []):
-        text = str(attachment.get("extracted_text") or "")
-        # OLM ingest stores text only for strong_text rows; EWS sync chunks any stored text, unlabelled or not.
-        if not text.strip():
-            continue
-        locator_index = (attachment.get("text_locator") or {}).get("attachment_index")
-        surface = primary_surface_payload(attachment.get("surfaces"))
-        surface_locator = surface.get("locator") if isinstance(surface.get("locator"), dict) else {}
-        chunks.extend(
-            chunk_attachment(
-                email_uid=uid,
-                filename=str(attachment.get("name") or ""),
-                text=text,
-                normalized_text=str(attachment.get("normalized_text") or ""),
-                parent_metadata=parent_metadata,
-                att_index=locator_index if isinstance(locator_index, int) else position,
-                attachment_id=str(attachment.get("attachment_id") or ""),
-                content_sha256=str(attachment.get("content_sha256") or ""),
-                extraction_state=str(attachment.get("extraction_state") or ""),
-                evidence_strength=str(attachment.get("evidence_strength") or "strong_text"),
-                ocr_used=bool(attachment.get("ocr_used")),
-                failure_reason=None,
-                surface_id=str(surface.get("surface_id") or ""),
-                surface_kind=str(surface.get("surface_kind") or "verbatim"),
-                surface_origin_kind=str(surface.get("origin_kind") or "native"),
-                surface_locator=surface_locator,
-                surface_ocr_confidence=float(surface.get("ocr_confidence") or 0.0),
-            )
-        )
-    return chunks
+def _record_completed_vectors(email_db: ArchiveDatabase, progress: _ReembedProgress) -> None:
+    """Tell the ingest ledger which messages have complete vectors, so incremental ingests skip them."""
+    if progress.completed_uids:
+        email_db.ingest_ledger.mark_vectors_completed(progress.completed_uids)
+        progress.completed_uids.clear()
 
 
 def _queue_reembed_email(
@@ -280,6 +246,7 @@ def _complete_reembed_email(email_db: ArchiveDatabase, embedder: Any, progress: 
         chunk_ids=pending.obsolete_ids,
     )
     progress.reembedded += 1
+    progress.completed_uids.append(uid)
     pending.chunks.clear()
 
 

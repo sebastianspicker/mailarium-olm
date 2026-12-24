@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,6 +90,13 @@ DEFAULT_EMBEDDING_MODEL_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 DEFAULT_IMAGE_EMBEDDING_MODEL = "google/siglip2-base-patch16-256"
 DEFAULT_IMAGE_EMBEDDING_MODEL_REVISION = "3f9f96cb90da5dbc758b01813f2f6f1aee24c1ab"
 _IMMUTABLE_MODEL_REVISION = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
+_BOOLEAN_VALUES = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
+
+logger = logging.getLogger(__name__)
+
+
+class SettingsError(ValueError):
+    """An environment or ``.env`` value that Mailarium cannot use; the message names the variable."""
 
 
 def _get_system_memory_gb() -> float:
@@ -150,11 +158,16 @@ def resolve_embedding_batch_size(device: str = "auto") -> int:
 
 
 def resolve_embedding_load_mode(mode: str = "auto") -> str:
-    """Normalize embedding load mode to a supported value."""
-    normalized = (mode or "auto").strip().lower()
-    if normalized in VALID_EMBEDDING_LOAD_MODES:
-        return normalized
-    return "auto"
+    """Normalize an embedding load mode, rejecting unknown ones because a fallback could reach the network."""
+    return _valid_choice("EMBEDDING_LOAD_MODE", mode or "", default="auto", valid=VALID_EMBEDDING_LOAD_MODES)
+
+
+def _valid_choice(name: str, value: str, *, default: str, valid: Collection[str]) -> str:
+    """Return the normalized value, or the default for an empty one, and reject anything not listed."""
+    normalized = value.strip().lower() or default
+    if normalized not in valid:
+        raise SettingsError(f"{name} must be one of: {', '.join(sorted(valid))} (got {value!r})")
+    return normalized
 
 
 def should_enable_image_embedding(min_memory_gb: float = 24.0) -> bool:
@@ -163,8 +176,7 @@ def should_enable_image_embedding(min_memory_gb: float = 24.0) -> bool:
     SigLIP2 adds substantial model memory on top of the text embedder.
     On lower-memory Apple Silicon machines, keep it opt-in via an override.
     """
-    override = os.getenv("IMAGE_EMBED_ALLOW_LOW_MEMORY", "").lower()
-    if override in ("1", "true", "yes"):
+    if env_bool("IMAGE_EMBED_ALLOW_LOW_MEMORY", False):
         return True
     return _get_system_memory_gb() >= min_memory_gb
 
@@ -174,9 +186,11 @@ class Settings:
     """Environment-backed settings for the Mailarium application.
 
     Every field has a corresponding env var (UPPER_SNAKE_CASE of the field
-    name).  Boolean fields accept ``"1"``, ``"true"``, or ``"yes"``
+    name).  Boolean fields accept ``1/true/yes/on`` and ``0/false/no/off``
     (case-insensitive).  Integer fields are parsed via ``env_int``
-    with min/max clamping.  MCP budget fields use the 3-tier precedence
+    with min/max clamping.  An empty value means the default; unreadable
+    booleans and integers are logged and ignored, while an unknown profile
+    or load mode is an error.  MCP budget fields use the 3-tier precedence
     described in ``MODEL_PROFILES`` above.
     """
 
@@ -206,7 +220,7 @@ class Settings:
 
     # Enable cross-encoder reranking (uses rerank_model below). The isolated
     # late-interaction backend is tried first when enabled and configured.
-    # Env: RERANK_ENABLED  |  Valid: 1/true/yes  |  Default: False
+    # Env: RERANK_ENABLED  |  Valid: 1/true/yes/on or 0/false/no/off  |  Default: False
     rerank_enabled: bool = False
 
     # HuggingFace model name for cross-encoder reranking.
@@ -214,7 +228,7 @@ class Settings:
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
     # Enable hybrid search combining semantic embeddings with BM25/sparse keyword search.
-    # Env: HYBRID_ENABLED  |  Valid: 1/true/yes  |  Default: False
+    # Env: HYBRID_ENABLED  |  Valid: 1/true/yes/on or 0/false/no/off  |  Default: False
     hybrid_enabled: bool = False
 
     # Env: DEVICE  |  Valid: "auto", "cpu", "mps", "cuda"  |  Default: "auto"
@@ -232,7 +246,7 @@ class Settings:
 
     # Enable sparse vector storage and retrieval via the in-memory inverted index.
     # Experimental opt-in; BM25 remains the default lexical path.
-    # Env: SPARSE_ENABLED  |  Valid: 1/true/yes  |  Default: False
+    # Env: SPARSE_ENABLED  |  Valid: 1/true/yes/on or 0/false/no/off  |  Default: False
     sparse_enabled: bool = False
 
     # SentenceTransformers SparseEncoder model used only when sparse_enabled.
@@ -244,7 +258,7 @@ class Settings:
     sparse_model_revision: str = ""
 
     # Enable an explicitly configured local late-interaction runner.
-    # Env: LATE_INTERACTION_ENABLED  |  Valid: 1/true/yes  |  Default: False
+    # Env: LATE_INTERACTION_ENABLED  |  Valid: 1/true/yes/on or 0/false/no/off  |  Default: False
     late_interaction_enabled: bool = False
 
     # Executable for the isolated JSONL late-interaction runner.
@@ -329,14 +343,20 @@ class Settings:
 
         MCP budget knobs use profile defaults: env override > profile > hardcoded.
         """
-        profile_name = os.getenv("MCP_MODEL_PROFILE", "auto").lower()
-        profile = MODEL_PROFILES.get(profile_name, MODEL_PROFILES["auto"])
-        if profile_name not in MODEL_PROFILES:
-            profile_name = "auto"
-        runtime_profile_name = os.getenv("RUNTIME_PROFILE", cls.runtime_profile).lower()
-        runtime_profile = RUNTIME_PROFILES.get(runtime_profile_name, RUNTIME_PROFILES[cls.runtime_profile])
-        if runtime_profile_name not in RUNTIME_PROFILES:
-            runtime_profile_name = cls.runtime_profile
+        profile_name = _valid_choice(
+            "MCP_MODEL_PROFILE",
+            os.getenv("MCP_MODEL_PROFILE", ""),
+            default=cls.mcp_model_profile,
+            valid=MODEL_PROFILES,
+        )
+        profile = MODEL_PROFILES[profile_name]
+        runtime_profile_name = _valid_choice(
+            "RUNTIME_PROFILE",
+            os.getenv("RUNTIME_PROFILE", ""),
+            default=cls.runtime_profile,
+            valid=RUNTIME_PROFILES,
+        )
+        runtime_profile = RUNTIME_PROFILES[runtime_profile_name]
 
         _reject_removed_environment_variables()
         embedding_model, embedding_model_revision = _model_identity_from_env(
@@ -365,7 +385,7 @@ class Settings:
             rerank_enabled=env_bool("RERANK_ENABLED", runtime_profile.get("rerank_enabled", cls.rerank_enabled)),
             rerank_model=os.getenv("RERANK_MODEL", cls.rerank_model),
             hybrid_enabled=env_bool("HYBRID_ENABLED", runtime_profile.get("hybrid_enabled", cls.hybrid_enabled)),
-            device=os.getenv("DEVICE", cls.device),
+            device=os.getenv("DEVICE") or cls.device,
             runtime_profile=runtime_profile_name,
             rag_scope=normalize_scope(os.getenv("RAG_SCOPE", cls.rag_scope)),
             sparse_enabled=env_bool("SPARSE_ENABLED", runtime_profile.get("sparse_enabled", cls.sparse_enabled)),
@@ -398,7 +418,8 @@ class Settings:
                 max_value=256,
             ),
             embedding_load_mode=resolve_embedding_load_mode(
-                os.getenv("EMBEDDING_LOAD_MODE", str(runtime_profile.get("embedding_load_mode", cls.embedding_load_mode)))
+                os.getenv("EMBEDDING_LOAD_MODE", "").strip()
+                or str(runtime_profile.get("embedding_load_mode", cls.embedding_load_mode))
             ),
             mcp_max_body_chars=env_int("MCP_MAX_BODY_CHARS", profile["mcp_max_body_chars"], min_value=0),
             mcp_max_response_tokens=env_int("MCP_MAX_RESPONSE_TOKENS", profile["mcp_max_response_tokens"], min_value=0),
@@ -486,7 +507,7 @@ def resolve_runtime_settings(
         overrides["sqlite_path"] = _runtime_path_override(sqlite_path, field_name="sqlite_path")
     if embedding_model:
         if embedding_model != base.embedding_model and embedding_model_revision is None:
-            raise ValueError("embedding_model_revision is required when overriding embedding_model")
+            raise SettingsError("embedding_model_revision is required when overriding embedding_model")
         overrides["embedding_model"] = embedding_model
     _apply_optional_runtime_overrides(
         embedding_model_revision=embedding_model_revision,
@@ -522,7 +543,7 @@ def resolve_runtime_summary(settings: Settings | None = None) -> dict[str, Any]:
         "image_embedding_model": active.image_embedding_model,
         "image_embedding_model_revision": active.image_embedding_model_revision,
         "image_search_enabled": active.image_search_enabled,
-        "mps_cache_clear_enabled": os.getenv("MPS_CACHE_CLEAR_ENABLED", "0") == "1",
+        "mps_cache_clear_enabled": env_bool("MPS_CACHE_CLEAR_ENABLED", False),
         "image_embedding_allowed": should_enable_image_embedding(),
         "memory_gb": round(_get_system_memory_gb(), 1),
     }
@@ -541,23 +562,24 @@ def configure_logging(level: str | None = None) -> None:
 
 def env_int(name: str, default: int, min_value: int = 1, max_value: int | None = None) -> int:
     """Parse an integer env var, clamping to [min_value, max_value] or returning default."""
-    raw = os.getenv(name)
-    if raw is None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
         return default
     try:
         value = int(raw)
-        if value < min_value:
-            return min_value
-        if max_value is not None and value > max_value:
-            return max_value
-        return value
     except ValueError:
+        logger.warning("Ignoring %s=%r: not a whole number; using %s", name, raw, default)
         return default
+    if value < min_value:
+        return min_value
+    if max_value is not None and value > max_value:
+        return max_value
+    return value
 
 
 def _runtime_path_from_env(name: str, default: str, *, field_name: str) -> str:
     """Resolve a runtime path from its environment variable or default."""
-    value = os.getenv(name, default)
+    value = os.getenv(name, "").strip() or default
     return str(validate_runtime_path(value, field_name=field_name))
 
 
@@ -578,9 +600,9 @@ def _model_identity_from_env(
     revision_was_set = revision_variable in os.environ
     revision = os.getenv(revision_variable, default_revision)
     if not model:
-        raise ValueError(f"{model_variable} must not be empty")
+        raise SettingsError(f"{model_variable} must not be empty")
     if model != default_model and not revision_was_set:
-        raise ValueError(f"{revision_variable} is required when overriding {model_variable}")
+        raise SettingsError(f"{revision_variable} is required when overriding {model_variable}")
     return model, require_model_revision(revision, variable_name=revision_variable)
 
 
@@ -588,16 +610,20 @@ def require_model_revision(value: str, *, variable_name: str) -> str:
     """Require a full commit hash so remote model identity cannot float."""
     revision = value.strip()
     if _IMMUTABLE_MODEL_REVISION.fullmatch(revision) is None:
-        raise ValueError(f"{variable_name} must be a full 40-character hexadecimal commit hash")
+        raise SettingsError(f"{variable_name} must be a full 40-character hexadecimal commit hash")
     return revision
 
 
 def env_bool(name: str, default: bool) -> bool:
     """Parse common truthy and falsey environment values with a safe default."""
-    raw = os.getenv(name)
-    if raw is None or raw == "":
+    raw = os.getenv(name, "").strip()
+    if not raw:
         return default
-    return raw.lower() in ("1", "true", "yes")
+    value = _BOOLEAN_VALUES.get(raw.lower())
+    if value is None:
+        logger.warning("Ignoring %s=%r: expected one of %s; using %s", name, raw, "/".join(_BOOLEAN_VALUES), default)
+        return default
+    return value
 
 
 def _reject_removed_environment_variables() -> None:
@@ -605,7 +631,7 @@ def _reject_removed_environment_variables() -> None:
     removed = [name for name in ("CHROMADB_PATH", "COLLECTION_NAME", "COLBERT_RERANK_ENABLED", "MPS_FLOAT16") if os.getenv(name)]
     if removed:
         joined = ", ".join(removed)
-        raise ValueError(
+        raise SettingsError(
             f"Removed environment variable(s): {joined}. "
             "Use VECTOR_INDEX_PATH for vector storage and current documented model settings."
         )

@@ -17,6 +17,19 @@ from .utils import ToolDepsProto, json_response, run_with_db, run_with_network
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
+_MAX_COMMUNITY_MEMBERS = 50
+
+
+def _cap_community_members(analysis: dict[str, Any]) -> dict[str, Any]:
+    """List the first members of each community beside its full size, leaving the cached result intact."""
+    if "communities" not in analysis:
+        return analysis
+    communities = [
+        {"members": entry["members"][:_MAX_COMMUNITY_MEMBERS], "member_count": len(entry["members"])}
+        for entry in analysis["communities"]
+    ]
+    return {**analysis, "communities": communities}
+
 
 def register(mcp: Any, deps: ToolDepsProto) -> None:
     """Register network analysis tools."""
@@ -54,7 +67,9 @@ def _register_network_analysis_tool(mcp: Any, deps: ToolDepsProto) -> None:
     @mcp.tool(name="email_network_analysis", annotations=deps.tool_annotations("Email Network Analysis"))
     async def email_network_analysis(params: NetworkAnalysisInput) -> str:
         """Analyze the communication network: centrality, communities, bridge nodes."""
-        return await run_with_network(deps, lambda db, net: json_response(net.network_analysis(top_n=params.top_n)))
+        return await run_with_network(
+            deps, lambda db, net: json_response(_cap_community_members(net.network_analysis(top_n=params.top_n)))
+        )
 
 
 def _register_relationship_paths_tool(mcp: Any, deps: ToolDepsProto) -> None:
@@ -72,13 +87,16 @@ def _register_relationship_paths_tool(mcp: Any, deps: ToolDepsProto) -> None:
         """
 
         def _work(db: ArchiveDatabase, net: Any) -> str:
-            paths = net.find_paths(
+            paths, limited = net.search_paths(
                 source=params.source,
                 target=params.target,
                 max_hops=params.max_hops,
                 top_k=params.top_k,
             )
-            return json_response({"paths": paths, "count": len(paths)})
+            payload: dict[str, Any] = {"paths": paths, "count": len(paths)}
+            if limited:
+                payload["search_limited"] = True
+            return json_response(payload)
 
         return await run_with_network(deps, _work)
 

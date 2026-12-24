@@ -5,19 +5,26 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from mailarium.platform.repo_paths import validate_runtime_path
 from mailarium.platform.settings import get_settings
+
+from .export_preview import EXPORT_PREVIEW_MAX_CHARS, is_export_preview
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
 
 
 def _maintenance_sqlite_path(sqlite_path: str | None) -> str:
-    """Resolve maintenance storage through the product runtime-path policy."""
+    """Resolve maintenance storage through the product runtime-path policy; never create a new archive."""
     selected = sqlite_path or get_settings().sqlite_path
-    return str(validate_runtime_path(str(selected), field_name="sqlite_path"))
+    resolved = validate_runtime_path(str(selected), field_name="sqlite_path")
+    if not Path(resolved).is_file():
+        raise FileNotFoundError(f"SQLite database not found: {resolved}")
+    return str(resolved)
 
 
 def _json_list(value: object) -> list[Any]:
@@ -85,7 +92,11 @@ def reingest_bodies(
     sqlite_path: str | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Backfill body_text/body_html for emails missing them in SQLite."""
+    """Backfill body_text/body_html for emails missing them in SQLite.
+
+    With ``force`` every email is re-parsed, but a stored body stays when the
+    export holds only its preview or no body text.
+    """
     from mailarium.archive import open_archive_database
 
     email_db = open_archive_database(_maintenance_sqlite_path(sqlite_path))
@@ -94,19 +105,24 @@ def reingest_bodies(
             all_uids = email_db.queries.all_uids()
             if not all_uids:
                 return {"updated": 0, "total": 0, "message": "No emails in database."}
-            updated = _reingest_matching_bodies(email_db, olm_path, all_uids, update_headers=True)
+            updated, kept = _reingest_matching_bodies(email_db, olm_path, all_uids, update_headers=True)
             email_db.commit()
             return {
                 "updated": updated,
+                "bodies_kept": kept,
                 "total": len(all_uids),
-                "message": f"Force-updated {updated} of {len(all_uids)} emails (bodies + headers).",
+                "message": (
+                    f"Force-updated {updated} of {len(all_uids)} emails (bodies + headers). "
+                    f"{kept} stored bodies kept because the export holds only a preview or no text. "
+                    "Run mailarium-ingest --reembed to bring the search vectors up to date."
+                ),
             }
 
         missing_uids = email_db.queries.uids_missing_body()
         if not missing_uids:
             return {"updated": 0, "total_missing": 0, "message": "All emails already have body text."}
 
-        updated = _reingest_matching_bodies(email_db, olm_path, missing_uids, update_headers=False)
+        updated, _kept = _reingest_matching_bodies(email_db, olm_path, missing_uids, update_headers=False)
         email_db.commit()
         return {
             "updated": updated,
@@ -123,31 +139,61 @@ def _reingest_matching_bodies(
     target_uids: set[str],
     *,
     update_headers: bool,
-) -> int:
-    """Update only requested messages from the OLM stream, committing periodically."""
+) -> tuple[int, int]:
+    """Update requested messages from the OLM stream; return how many were updated and how many bodies stayed."""
     from mailarium.ingestion.olm.parser import parse_olm
 
-    updated = 0
+    updated = kept = 0
     for email in parse_olm(olm_path):
         if email.uid not in target_uids:
             continue
-        _update_reingested_email(email_db, email, update_headers=update_headers)
+        kept += not _update_reingested_email(email_db, email, update_headers=update_headers)
         updated += 1
         if updated % 200 == 0:
             email_db.commit()
-    return updated
+    return updated, kept
 
 
-def _update_reingested_email(email_db: ArchiveDatabase, email: Any, *, update_headers: bool) -> None:
-    """Update reingested email while preserving the invariants of attachment reprocessing."""
-    email_db.messages.update_body_text(
-        email.uid,
-        email.clean_body,
-        email.body_html,
-        normalized_body_source=email.clean_body_source,
-        body_normalization_version=email.body_normalization_version,
-        commit=False,
+def _keeps_stored_body(email: Any, stored: Any, *, has_mailbox_copy: bool) -> bool:
+    """Return whether the stored body is more complete than what the export holds for this message."""
+    stored_body = str(stored["body_text"] or "") if stored is not None else ""
+    if not stored_body.strip() or stored_body == email.clean_body:
+        return False
+    # A recovery summary only describes a body without text.
+    if not email.clean_body.strip() or email.recovery_strategy.endswith("_summary"):
+        return True
+    if is_export_preview(email.clean_body, stored_body):
+        return True
+    # A preview may also show quoted text that cleaning removed from a filled body.
+    preview_only = email.recovery_strategy == "preview" or (
+        bool(email.preview_text) and email.body_text == email.preview_text and not (email.raw_body_text or email.raw_body_html)
     )
+    filled = any(stored[column] for column in ("raw_body_text", "raw_body_html", "body_html"))
+    return preview_only and (filled or len(stored_body) > EXPORT_PREVIEW_MAX_CHARS or has_mailbox_copy)
+
+
+def _update_reingested_email(email_db: ArchiveDatabase, email: Any, *, update_headers: bool) -> bool:
+    """Write the re-parsed body and optional headers; return False if the stored body was kept."""
+    previous_texts = email_db.messages.quotable_texts(email.uid)
+    keep_body = _keeps_stored_body(
+        email,
+        email_db.queries.email_identity_fingerprint(email.uid),
+        has_mailbox_copy=email_db.queries.has_mailbox_copy(email.uid),
+    )
+    if not keep_body:
+        email_db.messages.update_body_text(
+            email.uid,
+            email.clean_body,
+            email.body_html,
+            normalized_body_source=email.clean_body_source,
+            body_normalization_version=email.body_normalization_version,
+            body_kind=email.body_kind,
+            body_empty_reason=email.body_empty_reason,
+            recovery_strategy=email.recovery_strategy,
+            recovery_confidence=email.recovery_confidence,
+            commit=False,
+        )
+        email_db.ingest_ledger.record_body_fingerprint(email.uid, email.clean_body, commit=False)
     if update_headers:
         email_db.messages.update_headers(
             email.uid,
@@ -158,6 +204,9 @@ def _update_reingested_email(email_db: ArchiveDatabase, email: Any, *, update_he
             email_type=email.email_type,
             commit=False,
         )
+    if email_db.messages.quotable_texts(email.uid) != previous_texts:
+        email_db.evidence.recheck_message(email.uid, trigger="reingest_bodies")
+    return not keep_body
 
 
 def reingest_metadata(
@@ -291,7 +340,7 @@ def reextract_entities(
     from mailarium.ingestion.enrichment.language_analytics import select_entity_text_from_row
 
     if entity_extractor_fn is None:
-        return {"updated": 0, "total_candidates": 0, "message": "Entity extraction is unavailable."}
+        return {"updated": 0, "total_candidates": 0, "failed": True, "message": "Entity extraction is unavailable."}
 
     resolved_sqlite = _maintenance_sqlite_path(sqlite_path)
     email_db = open_archive_database(resolved_sqlite)
@@ -357,21 +406,43 @@ def _reextract_entity_row(
     from .ingest_embed_pipeline import EXCHANGE_ENTITY_EXTRACTION_VERSION, EXCHANGE_ENTITY_EXTRACTOR_KEY
 
     uid = str(row["uid"])
+    from mailarium.ingestion.enrichment.entity_occurrence_extractor import extract_entity_occurrence_rows_from_email
     from mailarium.ingestion.enrichment.language_analytics import select_entity_text_from_row
 
     body_text, _source = select_entity_text_from_row(row)
-    body_entities = extractor(body_text, str(row["sender_email"] or ""))
+    body_entities = [_coerce_entity(entity) for entity in extractor(body_text, str(row["sender_email"] or ""))]
     sources = (
         (_exchange_entities_from_row(row), EXCHANGE_ENTITY_EXTRACTOR_KEY, EXCHANGE_ENTITY_EXTRACTION_VERSION),
         (body_entities, extractor_key, extraction_version),
     )
     canonical = _canonical_entity_rows(sources)
     email_db.entities.delete_entity_mentions_for_email(uid, commit=False)
+    if not body_entities:
+        email_db.entities.mark_without_entities(uid, extractor_key)
     for (key, version), entries in _entities_by_provenance(canonical).items():
         email_db.entities.insert_entities_batch_idempotent(
             uid, entries, extractor_key=key, extraction_version=version, commit=False
         )
+    email_db.entities.insert_entity_occurrences(
+        uid,
+        extract_entity_occurrence_rows_from_email(_stored_occurrence_email(email_db, row), body_entities),
+        extractor_key=extractor_key,
+        extraction_version=extraction_version,
+        commit=False,
+    )
     return len(canonical)
+
+
+def _stored_occurrence_email(email_db: ArchiveDatabase, row: Any) -> SimpleNamespace:
+    """Rebuild the text surfaces of one stored email that entity occurrences point into."""
+    uid = str(row["uid"])
+    return SimpleNamespace(
+        segments=[SimpleNamespace(**segment) for segment in email_db.entities.stored_segments_for_email(uid)],
+        attachments=email_db.attachments.attachments_for_email(uid),
+        forensic_body_text=row["forensic_body_text"],
+        clean_body=row["body_text"],
+        raw_body_text=row["raw_body_text"],
+    )
 
 
 def _canonical_entity_rows(

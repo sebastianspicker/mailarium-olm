@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 
-from .email_quote_parsing import FORWARD_SEPARATOR_LABELS, WROTE_MARKERS, is_forward_separator, is_wrote_line
+from .email_quote_parsing import FORWARD_INTROS, FORWARD_SEPARATOR_LABELS, WROTE_MARKERS, is_forward_separator, is_wrote_line
 
 _SENT_FROM_DEVICES = (
     "iphone",
@@ -18,7 +19,8 @@ _SENT_FROM_DEVICES = (
     "blackberry",
 )
 _CLOSING_PHRASES = frozenset(
-    {
+    phrase.casefold()  # turns "ß" into "ss", as in the compared line
+    for phrase in (
         "best regards",
         "kind regards",
         "regards",
@@ -45,7 +47,62 @@ _CLOSING_PHRASES = frozenset(
         "med venlig hilsen",
         "z powazaniem",
         "z poważaniem",
-    }
+    )
+)
+
+
+# Lines that mark the text below a closing phrase as content: list items, postscripts and "label: value" lines.
+_RE_CONTENT_LINE = re.compile(r"(?:[-*•–]|\d{1,2}[.)])\s|(?:PS|P\.S\.|Nachtrag)(?![\w])|[^\s:][^:]{0,30}:\s+\S")
+_RE_HEADER_LINE = re.compile(r"\*?[^\W\d_][\w .\-]{0,25}\*?\s*:(?:\s|$)")
+_RE_CONTACT_LINE = re.compile(r"(?i)(?:tel|telefon|phone|mobil|mobile|fax|e-?mail|mail|web|[tmf])\.?\s*:")
+# Uncapitalized words that also occur in names of companies, departments, and streets.
+_CONNECTING_WORDS = frozenset(
+    [
+        "am",
+        "an",
+        "and",
+        "at",
+        "auf",
+        "bei",
+        "by",
+        "da",
+        "das",
+        "de",
+        "del",
+        "den",
+        "der",
+        "des",
+        "di",
+        "die",
+        "du",
+        "e",
+        "et",
+        "for",
+        "für",
+        "i",
+        "im",
+        "in",
+        "la",
+        "le",
+        "les",
+        "of",
+        "on",
+        "part",
+        "the",
+        "und",
+        "van",
+        "vom",
+        "von",
+        "y",
+        "zu",
+        "zum",
+        "zur",
+    ]
+)
+_DEVICE_FOOTERS = (
+    *(f"sent from my {device}" for device in _SENT_FROM_DEVICES),
+    "get outlook for ios",
+    "get outlook for android",
 )
 
 
@@ -71,11 +128,15 @@ def _find_last_line(text: str, predicate: Callable[[str], bool]) -> tuple[int, i
     return next(((start, end) for start, end, line in reversed(list(_line_spans(text))) if predicate(line)), None)
 
 
-def _find_wrote_line(text: str) -> tuple[int, int] | None:
+def find_wrote_line(text: str) -> tuple[int, int] | None:
     """Return the bounds of the first reply-attribution line, including headers wrapped over two lines."""
     spans = list(_line_spans(text))
     for index, (start, end, line) in enumerate(spans):
-        next_line = spans[index + 1][2] if index + 1 < len(spans) else ""
+        below = [span[2] for span in spans[index + 1 : index + 4]]
+        next_line = below[0] if below else ""
+        if not next_line.strip():  # a quote may follow after blank lines, a wrapped header line may not
+            next_line = next((value for value in below if value.strip()), "")
+            next_line = next_line if next_line.lstrip().startswith((">", *'"\u201e\u201c\u00bb\u00ab')) else ""
         if is_wrote_line(line, markers=WROTE_MARKERS, next_line=next_line):
             return start, end
     return None
@@ -86,7 +147,32 @@ def _is_forward_separator(line: str) -> bool:
     return is_forward_separator(line, min_dash_count=3, labels=FORWARD_SEPARATOR_LABELS)
 
 
+def forward_boundary(text: str) -> int | None:
+    """Return the offset where forwarded or original-message content begins."""
+    spans = list(_line_spans(text))
+    for index, (start, _end, line) in enumerate(spans):
+        stripped = line.strip()
+        if is_forward_separator(line, min_dash_count=2) or stripped.casefold().startswith(FORWARD_INTROS):
+            return start
+        if len(stripped) >= 10 and not stripped.strip("_"):
+            below = next((spans[i][2].strip() for i in range(index + 1, len(spans)) if spans[i][2].strip()), "")
+            if below.casefold().startswith(("from:", "von:")):
+                return start
+    return None
+
+
 def strip_signature(body: str) -> tuple[str, bool]:
+    """Strip the sender's signature, leaving any forwarded content below it untouched."""
+    boundary = forward_boundary(body)
+    if boundary is None:
+        return _strip_own_signature(body)
+    head, had_signature = _strip_own_signature(body[:boundary])
+    if not had_signature:
+        return body, False
+    return f"{head}\n\n{body[boundary:]}", True
+
+
+def _strip_own_signature(body: str) -> tuple[str, bool]:
     """Detect and strip an email signature from body text."""
     if not body:
         return body, False
@@ -118,16 +204,46 @@ def _is_signature_tail(tail: str) -> bool:
 
 
 def _is_sentence_like(line: str) -> bool:
-    return len(line.split()) >= 3 and line.endswith((".", "!", "?"))
+    """Return whether a line reads as a sentence: closed by punctuation, or mostly uncapitalized, which names are not."""
+    words = line.split()
+    if len(words) >= 3 and line.endswith((".", "!", "?")):
+        return True
+    telling = [word for word in words if word not in _CONNECTING_WORDS]
+    plain = sum(word.isalpha() and word.islower() for word in telling)
+    return len(words) >= 4 and plain >= 2 and plain * 2 > len(telling)
+
+
+def is_device_footer(line: str) -> bool:
+    return line.casefold().startswith(_DEVICE_FOOTERS)
 
 
 def _device_signature(body: str) -> str:
-    """Return body text before a recognized device footer."""
-    match = _find_line(
-        body, lambda line: line.casefold().startswith(tuple(f"sent from my {device}" for device in _SENT_FROM_DEVICES))
-    )
-    match = match or _find_line(body, lambda line: line.casefold().startswith(("get outlook for ios", "get outlook for android")))
-    return body[: match[0]].rstrip() if match else ""
+    """Return body text without device footers, keeping what was written below them."""
+    match = _find_line(body, is_device_footer)
+    if not match:
+        return ""
+    before = body[: match[0]].rstrip()
+    below = body[match[1] :].strip("\r\n")
+    if starts_quoted_history(below):
+        return before
+    kept = "\n".join(line for line in below.split("\n") if not is_device_footer(line)).strip("\r\n").rstrip()
+    return f"{before}\n\n{kept}".strip() if kept else before
+
+
+def starts_quoted_history(text: str) -> bool:
+    """Return whether the text begins with a quoted or forwarded message."""
+    lines = text.lstrip().split("\n")
+    first = lines[0].strip()
+    if first.startswith(">"):
+        return not is_interleaved_reply(lines)
+    if _answers_below_header(lines[1:]) is not None:
+        return False
+    if first.casefold().startswith(("from:", "von:")) or (len(first) >= 10 and not first.strip("_-")):
+        return True
+    wrote = find_wrote_line("\n".join(lines[:4]))
+    if wrote and wrote[0] == 0:
+        return not is_interleaved_reply(lines[1:])
+    return _is_forward_separator(first)
 
 
 def _closing_signature(body: str) -> str:
@@ -136,19 +252,76 @@ def _closing_signature(body: str) -> str:
     if not match:
         return ""
     tail = [line.strip() for line in body[match[1] :].splitlines() if line.strip()]
-    if len(tail) > 8 or any(_is_sentence_like(line) for line in tail):
+    if len(tail) > 8 or any(_is_sentence_like(line) or _is_content_line(line) for line in tail):
+        return ""
+    if _is_thanks_before_content(body[match[0] :], tail):
         return ""
     return body[: match[0]].rstrip()
 
 
+def _is_content_line(line: str) -> bool:
+    return bool(_RE_CONTENT_LINE.match(line)) and not _RE_CONTACT_LINE.match(line)
+
+
+def _is_thanks_before_content(closing_and_tail: str, tail: list[str]) -> bool:
+    """A bare "Thanks" set off by a blank line closes the mail only when nothing but a name follows."""
+    lines = closing_and_tail.splitlines()
+    if lines[0].strip().casefold() not in {"thanks", "thank you"} or len(lines) < 2 or lines[1].strip():
+        return False
+    return len(tail) > 1 or any(len(line.split()) > 3 or line[0].islower() for line in tail)
+
+
+def is_interleaved_reply(lines: list[str]) -> bool:
+    """Return whether unquoted text follows ">" quoted lines, as in answers written between the quotes."""
+    quoted_seen = False
+    for line in lines:
+        if line.lstrip().startswith(">"):
+            quoted_seen = True
+        elif quoted_seen and line.strip():
+            return True
+    return False
+
+
+def _unquoted(lines: list[str]) -> list[str]:
+    return [line for line in lines if not line.lstrip().startswith(">")]
+
+
+def _answers_below_header(lines: list[str]) -> list[str] | None:
+    """Return the unquoted lines below a mail header when the message under it is quoted with ">".
+
+    An Outlook history is not quoted itself, but may quote older mail; its own lines are no answers.
+    """
+    first_quote = next((index for index, line in enumerate(lines) if line.lstrip().startswith(">")), None)
+    if first_quote is None or any(line.strip() and not _RE_HEADER_LINE.match(line) for line in lines[:first_quote]):
+        return None
+    return _unquoted(lines[first_quote:]) if is_interleaved_reply(lines[first_quote:]) else None
+
+
+def _strip_interleaved_quotes(body: str, match: tuple[int, int] | None, *, header: bool) -> tuple[str, int] | None:
+    """Drop only the attribution or header and the quoted lines when answers are written between the quotes."""
+    if not match:
+        return None
+    attribution, *rest = body[match[0] :].split("\n")
+    if not header and rest and not attribution.rstrip().endswith(":") and rest[0].rstrip().endswith(":"):
+        rest = rest[1:]  # second half of a wrapped attribution
+    answers = _answers_below_header(rest) if header else _unquoted(rest) if is_interleaved_reply(rest) else None
+    if answers is None:
+        return None
+    original = "\n".join([body[: match[0]].rstrip(), "", *answers]).strip()
+    return original, body[match[0] :].count("\n") + 1 - len(answers)
+
+
 def strip_quoted_content(body: str, email_type: str = "original") -> tuple[str, int]:
-    """Strip clearly quoted reply or forwarding content from a body."""
-    if not body or email_type == "original":
+    """Strip clearly quoted reply content from a body; forwards keep what they forward."""
+    if not body or email_type in ("original", "forward"):
         return body, 0
 
-    for find in (lambda text: _find_line(text, _is_forward_separator), _find_wrote_line):
-        if result := _strip_at_match(body, find(body)):
-            return result
+    separator = _find_line(body, _is_forward_separator)
+    if result := _strip_interleaved_quotes(body, separator, header=True) or _strip_at_match(body, separator):
+        return result
+    wrote = find_wrote_line(body)
+    if result := _strip_interleaved_quotes(body, wrote, header=False) or _strip_at_match(body, wrote):
+        return result
     return _strip_trailing_quoted_block(body)
 
 

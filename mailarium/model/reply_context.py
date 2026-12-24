@@ -97,11 +97,11 @@ def _candidate_surfaces(body_text: str, body_html: str) -> list[tuple[str, str]]
     candidates: list[tuple[str, str]] = []
     if body_text.strip():
         if _looks_like_html(body_text):
-            candidates.append(("body_text_html", _html_to_text(body_text)))
+            candidates.append(("body_text_html", _html_to_text(body_text, strip_quoted=False)))
         else:
             candidates.append(("body_text", _clean_text(body_text)))
     if body_html.strip():
-        candidates.append(("body_html", _html_to_text(body_html)))
+        candidates.append(("body_html", _html_to_text(body_html, strip_quoted=False)))
     return candidates
 
 
@@ -155,12 +155,14 @@ def _reply_context_from_lines(lines: list[str], source: str) -> ReplyContext | N
         if start_index is None:
             continue
         block, header_count = _collect_header_block(lines, start_index)
+        if header_count < 3 and _is_reply_wrapper_line(line):
+            return None  # the attribution names the sender; a header further down belongs to an older message
         if header_count < 3:
             continue
         reply_from = _extract_identity_addresses([block.get("from", "")])
         reply_to = _extract_identity_addresses([block.get("to", "")])
         subject = decode_mime_words(block.get("subject", "")).strip()
-        date = normalize_date(block.get("date", ""))
+        date = normalize_date(block.get("date") or block.get("sent", ""))
         if reply_from or reply_to or subject or date:
             return ReplyContext(
                 from_email=reply_from[0] if reply_from else "",

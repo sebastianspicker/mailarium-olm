@@ -15,7 +15,7 @@ from .ranking import (
 )
 
 
-def _merge_single_lane_results(results: list[Any], *, exact_wording: bool) -> dict[str, Any]:
+def _merge_single_lane_results(results: list[Any]) -> dict[str, Any]:
     """Merge results from a single lane into a combined dictionary.
 
     Deduplicates results by their identity key, keeping the highest-scoring
@@ -23,7 +23,6 @@ def _merge_single_lane_results(results: list[Any], *, exact_wording: bool) -> di
 
     Args:
         results: List of search results to merge.
-        exact_wording: Whether exact wording matching is requested (affects scoring).
 
     Returns:
         A dictionary mapping result identity keys to the best result for each key.
@@ -31,7 +30,7 @@ def _merge_single_lane_results(results: list[Any], *, exact_wording: bool) -> di
     combined_results: dict[str, Any] = {}
     for result in results:
         key = _result_identity_key(result, fallback="lane_1")
-        _remember_best_result(combined_results, key=key, result=result, exact_wording=exact_wording)
+        _remember_best_result(combined_results, key=key, result=result)
     return combined_results
 
 
@@ -92,8 +91,7 @@ def _single_lane_runtime_context(
         base_lane_query=query,
     )
     lane_diagnostics = [diagnostics]
-    exact_wording = bool(search_kwargs.get("_exact_wording_requested"))
-    combined_results = _merge_single_lane_results([*results, *segment_results], exact_wording=exact_wording)
+    combined_results = _merge_single_lane_results([*results, *segment_results])
     return combined_results, lane_diagnostics, expansion_terms
 
 
@@ -124,7 +122,6 @@ def _search_single_lane(
     Returns:
         A tuple of (results, lane_diagnostics, payload).
     """
-    exact_wording = bool(search_kwargs.get("_exact_wording_requested"))
     query = query_lanes[0]
     combined_results, lane_diagnostics, expansion_terms = _single_lane_runtime_context(
         retriever=retriever,
@@ -136,7 +133,6 @@ def _search_single_lane(
     )
     return _assemble_single_lane_results(
         combined_results=combined_results,
-        exact_wording=exact_wording,
         lane_diagnostics=lane_diagnostics,
         expansion_terms=expansion_terms,
         query_lanes=query_lanes,
@@ -147,7 +143,6 @@ def _search_single_lane(
 def _assemble_single_lane_results(
     *,
     combined_results: dict[str, Any],
-    exact_wording: bool,
     lane_diagnostics: list[dict[str, Any]],
     expansion_terms: list[str],
     query_lanes: list[str],
@@ -160,7 +155,6 @@ def _assemble_single_lane_results(
 
     Args:
         combined_results: Dictionary of merged results from all sources.
-        exact_wording: Whether exact wording matching is requested.
         lane_diagnostics: List of diagnostics items for each lane.
         expansion_terms: List of query expansion terms to track.
         query_lanes: List of query lane strings.
@@ -171,7 +165,7 @@ def _assemble_single_lane_results(
     """
     ranked_results = sorted(
         combined_results.items(),
-        key=lambda item: _result_competition_key(item[1], exact_wording=exact_wording),
+        key=lambda item: _result_competition_key(item[1]),
         reverse=True,
     )
     lane_diagnostics[0]["new_key_count"] = len(ranked_results)

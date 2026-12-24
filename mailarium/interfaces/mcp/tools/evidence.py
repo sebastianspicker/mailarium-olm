@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from mailarium.archive.repositories.custody import ExportNotLoggedError
+
 from ..models.evidence import (
     CustodyChainInput,
     EmailDossierInput,
@@ -87,6 +89,8 @@ def _search_evidence_response(db: ArchiveDatabase, params: EvidenceQueryInput) -
         category=params.category,
         min_relevance=params.min_relevance,
         limit=params.limit,
+        offset=params.offset,
+        by_relevance=params.sort == "relevance",
     )
     if not params.include_quotes:
         result = {**result, "items": _compact_evidence_items(result["items"])}
@@ -98,15 +102,18 @@ def _search_evidence_response(db: ArchiveDatabase, params: EvidenceQueryInput) -
 
 def _timeline_evidence_response(db: ArchiveDatabase, params: EvidenceQueryInput) -> str:
     """Return chronologically filtered evidence with optional quote compaction and empty-state guidance."""
-    items = db.evidence.evidence_timeline(
+    # The list query is already chronological, filters by email and counts every match.
+    result = db.evidence.list_evidence(
         category=params.category,
         min_relevance=params.min_relevance,
+        email_uid=params.email_uid,
         limit=params.limit,
         offset=params.offset,
     )
+    items = result["items"]
     if not params.include_quotes:
         items = _compact_evidence_items(items)
-    payload: dict[str, Any] = {"mode": "timeline", "items": items, "total": len(items)}
+    payload: dict[str, Any] = {"mode": "timeline", "items": items, "total": result["total"]}
     if not items:
         payload["message"] = "No evidence items found for the given filters."
     return json_response(payload)
@@ -120,12 +127,29 @@ def _list_evidence_response(db: ArchiveDatabase, params: EvidenceQueryInput) -> 
         email_uid=params.email_uid,
         limit=params.limit,
         offset=params.offset,
+        by_relevance=True,
     )
     if not params.include_quotes:
         result = {**result, "items": _compact_evidence_items(result["items"])}
     result["mode"] = "list"
     if not result["items"]:
         result["message"] = "No evidence items found. Use evidence_add to start collecting evidence."
+    return json_response(result)
+
+
+def _export_evidence_response(db: ArchiveDatabase, params: EvidenceExportInput) -> str:
+    """Write the evidence report and report a file whose custody event is missing as an error."""
+    from mailarium.investigation.evidence_exporter import EvidenceExporter
+
+    try:
+        result = EvidenceExporter(db).export_file(
+            output_path=params.output_path,
+            fmt=params.format,
+            min_relevance=params.min_relevance,
+            category=params.category,
+        )
+    except ExportNotLoggedError as exc:
+        return json_error(str(exc))
     return json_response(result)
 
 
@@ -163,7 +187,10 @@ def _register_custody_tools(mcp: Any, deps: ToolDepsProto) -> None:
         annotations=deps.tool_annotations("Email Provenance & Source Tracing"),
     )
     async def email_provenance(params: EmailProvenanceInput) -> str:
-        """Full provenance for an email: OLM source hash, ingestion run, custody events."""
+        """Full provenance for an email: OLM source hash, ingestion run, mailbox source, custody events.
+
+        ingestion_run is null when no run is recorded; ingestion_run_note then says why.
+        """
 
         def _work(db: ArchiveDatabase) -> str:
             return json_response(db.custody.email_provenance(params.email_uid), default=str)
@@ -191,7 +218,7 @@ def _register_dossier_tool(mcp: Any, deps: ToolDepsProto) -> None:
 
     @mcp.tool(
         name="email_dossier",
-        annotations=deps.idempotent_write_annotations("Generate/Preview Evidence Collection"),
+        annotations=deps.write_tool_annotations("Generate/Preview Evidence Collection"),
     )
     async def email_dossier(params: EmailDossierInput) -> str:
         """Generate or preview an evidence collection report.
@@ -223,19 +250,22 @@ def _register_dossier_tool(mcp: Any, deps: ToolDepsProto) -> None:
             from mailarium.investigation.dossier_generator import DossierGenerator
 
             gen = DossierGenerator(db, network=network)
-            result = gen.generate_file(
-                output_path=params.output_path,
-                fmt=params.format,
-                title=params.title,
-                collection_reference=params.collection_reference,
-                custodian=params.custodian,
-                prepared_by=params.prepared_by,
-                min_relevance=params.min_relevance,
-                category=params.category,
-                include_relationships=params.include_relationships,
-                include_custody=params.include_custody,
-                persons_of_interest=params.persons_of_interest,
-            )
+            try:
+                result = gen.generate_file(
+                    output_path=params.output_path,
+                    fmt=params.format,
+                    title=params.title,
+                    collection_reference=params.collection_reference,
+                    custodian=params.custodian,
+                    prepared_by=params.prepared_by,
+                    min_relevance=params.min_relevance,
+                    category=params.category,
+                    include_relationships=params.include_relationships,
+                    include_custody=params.include_custody,
+                    persons_of_interest=params.persons_of_interest,
+                )
+            except ExportNotLoggedError as exc:
+                return json_error(str(exc))
             return json_response(result)
 
         return await run_with_db(deps, _work)
@@ -252,9 +282,10 @@ def _register_evidence_add_tool(mcp: Any, deps: ToolDepsProto) -> None:
     async def evidence_add(params: EvidenceAddInput) -> str:
         """Add an evidence item linked to a specific email.
 
-        The key_quote MUST be an exact substring from the email body - it is
-        automatically verified against stored body text. Use email_deep_context
-        to read the full email body before extracting a quote.
+        The key_quote MUST be copied exactly from the email's subject or body
+        text: it is verified only when it occurs there literally, as whole words
+        with the same case, punctuation and numbers. Use email_deep_context to
+        read the full email body before extracting a quote.
         """
 
         def _work(db: ArchiveDatabase) -> str:
@@ -286,7 +317,7 @@ def _register_evidence_query_tool(mcp: Any, deps: ToolDepsProto) -> None:
         """List, search, or view evidence timeline in one tool.
 
         Omit query to list all evidence. Set query to search text.
-        Use sort='date' for chronological timeline view.
+        The most relevant items come first; use sort='date' for chronological order.
         Filter by category, min_relevance, or email_uid.
         """
 
@@ -317,20 +348,23 @@ def _register_evidence_mutation_tools(mcp: Any, deps: ToolDepsProto) -> None:
 
     @mcp.tool(
         name="evidence_update",
-        annotations=deps.write_tool_annotations("Update Evidence Item"),
+        annotations=deps.destructive_write_annotations("Update Evidence Item"),
     )
     async def evidence_update(params: EvidenceUpdateInput) -> str:
         """Update an evidence item's category, quote, summary, relevance, or notes."""
 
         def _work(db: ArchiveDatabase) -> str:
-            updated = db.evidence.update_evidence(
-                params.evidence_id,
-                category=params.category,
-                key_quote=params.key_quote,
-                summary=params.summary,
-                relevance=params.relevance,
-                notes=params.notes,
-            )
+            try:
+                updated = db.evidence.update_evidence(
+                    params.evidence_id,
+                    category=params.category,
+                    key_quote=params.key_quote,
+                    summary=params.summary,
+                    relevance=params.relevance,
+                    notes=params.notes,
+                )
+            except ValueError as exc:
+                return json_error(str(exc))
             if not updated:
                 return json_error(f"Evidence item not found: {params.evidence_id}")
             return json_response(db.evidence.get_evidence(params.evidence_id))
@@ -357,7 +391,11 @@ def _register_evidence_mutation_tools(mcp: Any, deps: ToolDepsProto) -> None:
         annotations=deps.write_tool_annotations("Verify Evidence Quotes"),
     )
     async def evidence_verify() -> str:
-        """Re-verify all evidence quotes against source email body text."""
+        """Check all evidence quotes against the subject or body text of their source emails.
+
+        Returns the counts, the items whose verified flag changed, the items
+        whose content hash differs, and a reason for each unverified quote.
+        """
         return await run_with_db(deps, lambda db: json_response(db.evidence.verify_evidence_quotes()))
 
 
@@ -366,24 +404,12 @@ def _register_evidence_export_tools(mcp: Any, deps: ToolDepsProto) -> None:
 
     @mcp.tool(
         name="evidence_export",
-        annotations=deps.idempotent_write_annotations("Export Evidence Report"),
+        annotations=deps.write_tool_annotations("Export Evidence Report"),
     )
     async def evidence_export(params: EvidenceExportInput) -> str:
         """Export the evidence collection as an HTML report or CSV file."""
 
-        def _work(db: ArchiveDatabase) -> str:
-            from mailarium.investigation.evidence_exporter import EvidenceExporter
-
-            return json_response(
-                EvidenceExporter(db).export_file(
-                    output_path=params.output_path,
-                    fmt=params.format,
-                    min_relevance=params.min_relevance,
-                    category=params.category,
-                )
-            )
-
-        return await run_with_db(deps, _work)
+        return await run_with_db(deps, lambda db: _export_evidence_response(db, params))
 
     @mcp.tool(
         name="evidence_overview",

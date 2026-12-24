@@ -8,7 +8,8 @@ from typing import Any
 
 from mailarium.model.data_shapes import compact
 
-from .attachment_profiles import attachment_format_profile, extraction_quality_profile
+from .attachment_profiles import attachment_format_profile, cut_limitations, extraction_quality_profile
+from .rfc2822 import ical_event_text
 
 _FORMAL_DOCUMENT_EXTENSIONS = {".doc", ".docx", ".md", ".odt", ".pdf", ".rtf", ".txt"}
 _FORMAL_DOCUMENT_MIME_MARKERS = (
@@ -64,9 +65,10 @@ _MONTH_LABEL_RE = re.compile(
     r")\b"
 )
 _ICAL_FIELD_RE = re.compile(
-    r"(?im)^(SUMMARY|DTSTART|DTEND|LOCATION|ORGANIZER|ATTENDEE|STATUS|METHOD|SEQUENCE|UID|RECURRENCE-ID|DESCRIPTION)[^:\n]*:(.+)$"
+    r"(?im)^(SUMMARY|DTSTART|DTEND|LOCATION|ORGANIZER|ATTENDEE|STATUS|METHOD|SEQUENCE|UID|RECURRENCE-ID|DESCRIPTION)"
+    r"(?:;(?:\"[^\"\n]*\"|[^\":\n])*)?:(.+)$"
 )
-_ICAL_DATETIME_RE = re.compile(r"\b(20\d{2})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?)?")
+_ICAL_DATETIME_RE = re.compile(r"\b(20\d{2})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?")
 
 
 def _normalized_text(value: Any) -> str:
@@ -181,7 +183,7 @@ def attachment_review_recommendation(
             f"{format_label} is not currently supported for reliable extraction; keep it as a visible reference "
             "and review the original file directly."
         )
-    if _is_native_extraction(evidence_strength, extraction_state):
+    if _is_native_extraction(evidence_strength, extraction_state) and not extraction_quality.get("manual_review_required"):
         return _native_text_recommendation(format_label, handling_mode, source_type)
     if _is_ocr_extraction(evidence_strength, ocr_used):
         return "OCR-recovered text is usable, but the original page image should be checked before relying on fine wording."
@@ -266,6 +268,9 @@ def documentary_support_for_attachment(
             ocr_used=ocr_used,
             text_available=text_available,
         )
+        if cuts := cut_limitations(str(attachment.get("extracted_text") or "")):
+            format_profile["limitations"] = [*format_profile["limitations"], *cuts]
+            format_profile["manual_review_required"] = True
     extraction_quality = dict(attachment.get("extraction_quality") or {})
     if not extraction_quality:
         extraction_quality = extraction_quality_profile(
@@ -335,9 +340,9 @@ def _ical_to_iso(value: str) -> str:
     match = _ICAL_DATETIME_RE.search(compacted)
     if not match:
         return ""
-    year, month, day, hour, minute, second = match.groups()
+    year, month, day, hour, minute, second, utc = match.groups()
     if hour and minute:
-        return f"{year}-{month}-{day}T{hour}:{minute}:{second or '00'}"
+        return f"{year}-{month}-{day}T{hour}:{minute}:{second or '00'}{utc or ''}"
     return f"{year}-{month}-{day}"
 
 
@@ -404,7 +409,7 @@ def _spreadsheet_record_type(text: str) -> str:
     """Infer a spreadsheet record type from headers and filename hints."""
     lower_text = text.lower()
     if any(token in lower_text for token in ("time system", "nova time")):
-        return "time system_export"
+        return "time_system_export"
     if "attendance" in lower_text:
         return "attendance_export"
     if any(token in lower_text for token in ("arbeitszeit", "timesheet", "time sheet", "zeiterfassung")):
@@ -445,13 +450,14 @@ def calendar_semantics_for_attachment(
     if str(format_profile.get("format_family") or "") != "calendar":
         return None
     chronology_text = _attachment_chronology_text(attachment, documentary_support, title, snippet)
-    return _calendar_semantics_payload(_ical_field_map(chronology_text), chronology_text)
+    calendar_text = str(attachment.get("extracted_text") or "") or chronology_text
+    return _calendar_semantics_payload(_ical_field_map(calendar_text), chronology_text)
 
 
 def _ical_field_map(text: str) -> dict[str, list[str]]:
-    """Parse unfolded iCalendar lines into a multi-value field mapping."""
+    """Parse the first event's iCalendar lines into a multi-value field mapping."""
     field_map: dict[str, list[str]] = {}
-    for match in _ICAL_FIELD_RE.finditer(text):
+    for match in _ICAL_FIELD_RE.finditer(ical_event_text(text)):
         key, value = match.group(1).upper(), compact(match.group(2))
         field_map.setdefault(key, [])
         if value and value not in field_map[key]:

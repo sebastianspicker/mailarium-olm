@@ -6,8 +6,7 @@ import argparse
 import sys
 from typing import TYPE_CHECKING
 
-from mailarium.interfaces.cli.console import rich_text
-from mailarium.platform.sanitization import sanitize_untrusted_text
+from mailarium.interfaces.cli.console import make_console, rich_text
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -55,44 +54,28 @@ def browse(
         print("No emails found.")
         return
 
-    try:
-        from rich.console import Console
-        from rich.table import Table
+    from rich.table import Table
 
-        console = Console()
-        table = Table(
-            title=f"[bold]Emails: page {page_num}/{total_pages} ({total:,} total)[/]",
-            border_style="dim",
-            show_lines=True,
-        )
-        table.add_column("#", style="dim", width=5, justify="right")
-        table.add_column("Date", width=10)
-        table.add_column("Sender", width=28)
-        table.add_column("Subject", min_width=30)
-        table.add_column("UID", width=14, style="dim")
+    console = make_console()
+    table = Table(
+        title=f"[bold]Emails: page {page_num}/{total_pages} ({total:,} total)[/]",
+        border_style="dim",
+        show_lines=True,
+    )
+    table.add_column("#", style="dim", width=5, justify="right")
+    table.add_column("Date", width=10)
+    table.add_column("Sender", width=28)
+    table.add_column("Subject", min_width=30)
+    table.add_column("UID", width=14, style="dim")
 
-        for i, email in enumerate(emails, start=offset + 1):
-            subject = rich_text(email.get("subject", "(no subject)"))
-            sender_val = rich_text(email.get("sender_email", "?"))
-            date_val = rich_text(str(email.get("date", "?"))[:10])
-            uid = rich_text(email.get("uid", "?")[:12])
-            table.add_row(str(i), date_val, sender_val, subject, uid)
+    for i, email in enumerate(emails, start=offset + 1):
+        subject = rich_text(email.get("subject", "(no subject)"))
+        sender_val = rich_text(email.get("sender_email", "?"))
+        date_val = rich_text(str(email.get("date", "?"))[:10])
+        uid = rich_text(email.get("uid", "?")[:12])
+        table.add_row(str(i), date_val, sender_val, subject, uid)
 
-        console.print(table)
-        console.print(f"  [dim]Showing {offset + 1}–{offset + len(emails)} of {total:,}[/]")
-        if offset + limit < total:
-            console.print(f"  [dim]Next page: browse --page {page_num + 1} --page-size {limit}[/]")
-    except ImportError:
-        print(f"\nBrowsing emails: page {page_num}/{total_pages} ({total} total)\n")
-        for i, email in enumerate(emails, start=offset + 1):
-            subject = sanitize_untrusted_text(str(email.get("subject", "(no subject)")))
-            sender_val = sanitize_untrusted_text(str(email.get("sender_email", "?")))
-            date_val = sanitize_untrusted_text(str(email.get("date", "?")))[:10]
-            uid = sanitize_untrusted_text(str(email.get("uid", "?")))[:12]
-            conversation_id = sanitize_untrusted_text(str(email.get("conversation_id", "")))[:20]
-            print(f"  {i:>4}  {date_val}  {sender_val:<30}  {subject}")
-            print(f"        uid: {uid}  conv: {conversation_id}")
-
-        print(f"\nShowing {offset + 1}–{offset + len(emails)} of {total}")
-        if offset + limit < total:
-            print(f"Next page: --browse --page {page_num + 1} --page-size {limit}")
+    console.print(table)
+    console.print(f"  [dim]Showing {offset + 1}–{offset + len(emails)} of {total:,}[/]")
+    if offset + limit < total:
+        console.print(f"  [dim]Next page: browse --page {page_num + 1} --page-size {limit}[/]")

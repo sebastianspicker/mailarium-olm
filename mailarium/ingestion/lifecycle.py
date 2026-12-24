@@ -8,6 +8,8 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
+from mailarium.archive.locking import retry_while_locked
+
 from .context import IngestRuntime
 
 if TYPE_CHECKING:
@@ -54,17 +56,6 @@ def _update_ingest_checkpoint_safe(
             commit=True,
             skip_locked=allow_locked_skip,
         )
-    except TypeError:
-        updated = checkpoint_store.ingest_ledger.update_ingest_checkpoint(
-            run_id=run_id,
-            olm_path=olm_path,
-            last_batch_ordinal=last_batch_ordinal,
-            emails_parsed=emails_parsed,
-            emails_inserted=emails_inserted,
-            last_email_uid=last_email_uid,
-            status=status,
-            commit=True,
-        )
     except sqlite3.OperationalError as exc:
         if allow_locked_skip and "locked" in str(exc).lower():
             logger.debug(
@@ -99,8 +90,17 @@ def initialize_ingest_checkpoint(runtime: IngestRuntime) -> None:
     """Load or create the checkpoint that controls resumable ingestion."""
     store = runtime.checkpoint_store
     if store and runtime.request.resume:
-        checkpoint = store.ingest_ledger.latest_ingest_checkpoint(olm_path=runtime.request.olm_path)
-        if isinstance(checkpoint, dict):
+        checkpoint = store.ingest_ledger.latest_ingest_checkpoint(
+            olm_path=runtime.request.olm_path,
+            file_size_bytes=os.path.getsize(runtime.request.olm_path),
+        )
+        if checkpoint is None:
+            logger.warning(
+                "Nothing to resume for %s: its newest ingest run is finished or read a file of another size. "
+                "Starting at the first message.",
+                runtime.request.olm_path,
+            )
+        else:
             runtime.resume_skip = max(int(checkpoint.get("emails_parsed") or 0), 0)
             runtime.resumed = runtime.resume_skip > 0
     if not runtime.bookkeeping_db:
@@ -149,7 +149,7 @@ def initialize_ingest_pipeline(runtime: IngestRuntime) -> None:
 def checkpoint_ingest(runtime: IngestRuntime, *, status: str, stage: str, allow_locked_skip: bool) -> None:
     """Persist progress after a processed batch so ingestion can resume safely."""
     _update_ingest_checkpoint_safe(
-        checkpoint_store=runtime.checkpoint_store,
+        checkpoint_store=runtime.checkpoint_store if allow_locked_skip else runtime.bookkeeping_db,
         run_id=runtime.run_id,
         olm_path=runtime.request.olm_path,
         last_batch_ordinal=runtime.batch_ordinal,
@@ -167,15 +167,10 @@ def checkpoint_ingest(runtime: IngestRuntime, *, status: str, stage: str, allow_
 def complete_ingest(runtime: IngestRuntime, stats: dict[str, Any]) -> None:
     """Flush outstanding work, close progress, and return final ingest metrics."""
     if runtime.bookkeeping_db and runtime.run_id is not None:
-        runtime.bookkeeping_db.ingest_ledger.record_ingestion_complete(
-            runtime.run_id,
-            {
-                "emails_parsed": runtime.counters.emails,
-                "emails_inserted": stats["sqlite_inserted"],
-            },
-        )
-        if runtime.checkpoint_store:
-            runtime.checkpoint_store.ingest_ledger.clear_ingest_checkpoint(runtime.run_id, commit=True)
+        ledger, run_id = runtime.bookkeeping_db.ingest_ledger, runtime.run_id
+        totals = {"emails_parsed": runtime.counters.emails, "emails_inserted": stats["sqlite_inserted"]}
+        retry_while_locked(lambda: ledger.record_ingestion_complete(run_id, totals))
+        retry_while_locked(lambda: ledger.clear_ingest_checkpoint(run_id, commit=True))
     runtime.dependencies.resolve_runtime_summary(runtime.settings)
 
 
@@ -190,13 +185,16 @@ def fail_ingest(runtime: IngestRuntime, exc: BaseException) -> None:
             logger.warning("Background ingest pipeline abort failed", exc_info=True)
     if not runtime.bookkeeping_db or runtime.run_id is None:
         return
-    checkpoint_ingest(runtime, status="failed", stage="ingestion_failed", allow_locked_skip=False)
-    inserted = int(getattr(runtime.pipeline, "sqlite_inserted", 0) or 0)
-    runtime.bookkeeping_db.ingest_ledger.record_ingestion_failure(
-        runtime.run_id,
-        error_message=str(exc),
-        stats={"emails_parsed": runtime.counters.emails, "emails_inserted": inserted},
-    )
+    try:
+        checkpoint_ingest(runtime, status="failed", stage="ingestion_failed", allow_locked_skip=False)
+        inserted = int(getattr(runtime.pipeline, "sqlite_inserted", 0) or 0)
+        runtime.bookkeeping_db.ingest_ledger.record_ingestion_failure(
+            runtime.run_id,
+            error_message=str(exc),
+            stats={"emails_parsed": runtime.counters.emails, "emails_inserted": inserted},
+        )
+    except Exception:  # the caller re-raises the original failure, which must not be replaced by this one
+        logger.warning("Could not record that ingest run %s failed", runtime.run_id, exc_info=True)
 
 
 def close_ingest_runtime(runtime: IngestRuntime) -> None:

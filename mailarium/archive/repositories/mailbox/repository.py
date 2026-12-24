@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import sqlite3
+from collections.abc import Callable
 
+from mailarium.model.mailbox_models import OutcomeNotRecordedError
+
+from ...locking import retry_while_locked
 from .accounts import MailboxAccountRepository
 from .proposals import MailboxProposalRepository
 from .session import MailboxSession
@@ -14,8 +18,6 @@ class MailboxRepository:
     """Account, source/cursor, and proposal repositories over one mailbox session.
 
     ``ArchiveDatabase.mailbox`` binds this to the archive connection and lock.
-    :meth:`open_standalone` keeps a separate mailbox-state file for callers
-    that operate without a canonical archive.
     """
 
     def __init__(self, session: MailboxSession) -> None:
@@ -24,14 +26,17 @@ class MailboxRepository:
         self.sources = MailboxSourceRepository(session)
         self.proposals = MailboxProposalRepository(session)
 
-    @classmethod
-    def open_standalone(cls, path: str | Path) -> MailboxRepository:
-        """Open mailbox state in its own SQLite file; the caller must :meth:`close` it."""
-        return cls(MailboxSession.standalone(path))
-
-    def close(self) -> None:
-        """Close a standalone connection; a shared archive connection stays open."""
-        self._session.close()
+    def record_patiently[T](self, write: Callable[[], T]) -> T:
+        """Record what already happened in the mailbox, waiting about a minute for other writers of the archive."""
+        try:
+            return retry_while_locked(write)
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc):
+                raise
+            raise OutcomeNotRecordedError(
+                "The action may have been carried out, but the archive stayed locked and the result is not recorded. "
+                "Run 'mailarium mailbox reconcile' for this proposal before you do anything else with it."
+            ) from exc
 
 
 __all__ = ["MailboxRepository"]

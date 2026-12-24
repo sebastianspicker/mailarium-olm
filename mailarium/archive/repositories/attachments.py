@@ -12,6 +12,7 @@ from mailarium.model.attachment_surfaces import build_attachment_surfaces
 
 from ..locking import ArchiveRepository, archive_repository
 from ..sql import escape_like as _escape_like
+from .message_rows import merge_stored_attachments
 
 
 def _attachment_filter_conditions(
@@ -47,34 +48,8 @@ def _json_object(raw: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _surface_payload(row: sqlite3.Row) -> dict[str, object]:
-    """Decode a stored surface row into its public attachment payload."""
-    return {
-        "surface_id": str(row["surface_id"] or ""),
-        "surface_kind": str(row["surface_kind"] or ""),
-        "origin_kind": str(row["origin_kind"] or ""),
-        "text": str(row["text"] or ""),
-        "normalized_text": str(row["normalized_text"] or ""),
-        "alignment_map": _json_object(row["alignment_map_json"]),
-        "language": str(row["language"] or "unknown") or "unknown",
-        "language_confidence": str(row["language_confidence"] or ""),
-        "ocr_confidence": float(row["ocr_confidence"] or 0.0),
-        "surface_hash": str(row["surface_hash"] or ""),
-        "locator": _json_object(row["locator_json"]),
-        "quality": _json_object(row["quality_json"]),
-    }
-
-
-def _surfaces_by_attachment(rows: list[sqlite3.Row]) -> dict[str, list[dict[str, object]]]:
-    """Group decoded surface rows by attachment identifier."""
-    surfaces: dict[str, list[dict[str, object]]] = {}
-    for row in rows:
-        surfaces.setdefault(str(row["attachment_id"] or ""), []).append(_surface_payload(row))
-    return surfaces
-
-
-def _attachment_payload(row: sqlite3.Row, surfaces: dict[str, list[dict[str, object]]]) -> dict:
-    """Combine an attachment row with its ordered searchable surfaces."""
+def _attachment_payload(row: sqlite3.Row) -> dict:
+    """Combine an attachment row with the searchable surfaces derived from it."""
     attachment = dict(row)
     attachment["text_locator"] = _json_object(attachment.get("text_locator_json"))
     attachment_id = str(attachment.get("attachment_id") or "")
@@ -87,7 +62,6 @@ def _attachment_payload(row: sqlite3.Row, surfaces: dict[str, list[dict[str, obj
         evidence_strength=str(attachment.get("evidence_strength") or ""),
         ocr_used=bool(attachment.get("ocr_used")),
         ocr_confidence=float(attachment.get("ocr_confidence") or 0.0),
-        surfaces=surfaces.get(attachment_id),
     )
     return enrich_attachment_record(attachment)
 
@@ -103,17 +77,14 @@ class AttachmentRepository(ArchiveRepository):
             "evidence_strength, ocr_used, ocr_engine, ocr_lang, ocr_confidence, failure_reason, text_preview, "
             "extracted_text, normalized_text, text_normalization_version, locator_version, text_source_path, "
             "text_locator_json "
-            "FROM attachments WHERE email_uid = ?",
+            "FROM attachments WHERE email_uid = ? ORDER BY id",
             (uid,),
         ).fetchall()
-        surface_rows = self.conn.execute(
-            "SELECT attachment_id, attachment_name, surface_id, surface_kind, origin_kind, text, normalized_text, "
-            "alignment_map_json, language, language_confidence, ocr_confidence, surface_hash, locator_json, quality_json "
-            "FROM attachment_surfaces WHERE email_uid = ?",
-            (uid,),
-        ).fetchall()
-        surfaces = _surfaces_by_attachment(surface_rows)
-        return [_attachment_payload(row, surfaces) for row in rows]
+        return [_attachment_payload(row) for row in rows]
+
+    def merged_with_stored(self, uid: str, attachments: list[dict]) -> list[tuple[dict, bool]]:
+        """Return the rows an update would store, each with a flag that tells whether it keeps the stored extraction."""
+        return merge_stored_attachments(attachments, self.attachments_for_email(uid))
 
     def attachment_owner_uids(self) -> set[str]:
         """Return every message UID that owns at least one attachment row."""
@@ -208,20 +179,20 @@ class AttachmentRepository(ArchiveRepository):
         offset: int = 0,
     ) -> dict:
         """Browse attachments with optional filters. Joins with emails table."""
-        from_managere = " FROM attachments a JOIN emails e ON a.email_uid = e.uid"
+        from_clause = " FROM attachments a JOIN emails e ON a.email_uid = e.uid"
         conditions, params = _attachment_filter_conditions(filename, extension, mime_type)
         if sender:
             conditions.append("(e.sender_email LIKE ? ESCAPE '\\' OR e.sender_name LIKE ? ESCAPE '\\')")
             params.extend([f"%{_escape_like(sender)}%", f"%{_escape_like(sender)}%"])
-        where_managere = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+        where_clause = (" WHERE " + " AND ".join(conditions)) if conditions else ""
 
-        total = self.conn.execute("SELECT COUNT(*) AS cnt" + from_managere + where_managere, params).fetchone()["cnt"]
+        total = self.conn.execute("SELECT COUNT(*) AS cnt" + from_clause + where_clause, params).fetchone()["cnt"]
 
         rows = self.conn.execute(
             "SELECT a.name, a.mime_type, a.size, a.is_inline,"
             " a.email_uid, e.subject, e.sender_email, e.date"
-            + from_managere
-            + where_managere
+            + from_clause
+            + where_clause
             + " ORDER BY e.date DESC LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()

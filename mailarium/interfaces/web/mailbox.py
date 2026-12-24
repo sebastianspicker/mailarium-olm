@@ -7,6 +7,7 @@ from typing import Any
 import streamlit as st
 
 from .presentation import build_register_table_html
+from .workspace import _escape_markdown
 
 
 def render_mailbox_page(*, service: Any) -> None:
@@ -36,13 +37,14 @@ def render_mailbox_page(*, service: Any) -> None:
         with st.spinner("Synchronizing selected EWS folders..."):
             try:
                 result = service.sync(account_id)
+            except PermissionError as exc:  # The message names the switch that has to be enabled.
+                st.error(f"Synchronization refused: {_escape_markdown(str(exc))}")
             except Exception as exc:  # Streamlit must render a stable error state for remote failures.
                 st.error(
                     f"Synchronization failed ({type(exc).__name__}). Folders processed before the failure may already be stored."
                 )
             else:
-                st.success("Selected folders synchronized.")
-                st.json(result, expanded=False)
+                _render_sync_outcome(result)
 
     st.markdown("<h3 class='analysis-heading'>Action proposals</h3>", unsafe_allow_html=True)
     proposals = service.proposals()
@@ -73,6 +75,21 @@ def render_mailbox_page(*, service: Any) -> None:
         st.caption("Approve or reject proposals with mailarium mailbox in the local CLI.")
     else:
         st.info("No action proposals are waiting.")
+
+
+def _render_sync_outcome(result: dict[str, Any]) -> None:
+    """Report success only when every folder finished within this bounded pass."""
+    folders = result.get("folders", {})
+    failed = [f"{name} ({totals['error']})" for name, totals in folders.items() if totals.get("error")]
+    unfinished = [str(name) for name, totals in folders.items() if not totals.get("complete") and not totals.get("error")]
+    if failed:
+        st.error(f"Could not be synchronized: {_escape_markdown(', '.join(failed))}. The other folders are up to date.")
+    if unfinished:
+        names = _escape_markdown(", ".join(unfinished))
+        st.warning(f"Not finished yet: {names}. Press the button again to continue.")
+    elif not failed:
+        st.success("Selected folders synchronized.")
+    st.json(result, expanded=False)
 
 
 def _render_readiness(readiness: dict[str, Any]) -> None:

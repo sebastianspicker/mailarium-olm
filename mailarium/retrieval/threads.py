@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -9,6 +10,8 @@ from mailarium.model.rfc2822 import normalize_date
 
 from .models import SearchResult
 from .result_filters import _attachment_dedup_key, _email_dedup_key
+
+_VisibleResults = Callable[[list[SearchResult]], list[SearchResult]]
 
 
 def _parsed_thread_date(value: Any) -> datetime | None:
@@ -25,37 +28,47 @@ def _parsed_thread_date(value: Any) -> datetime | None:
     return parsed
 
 
-def thread_results(collection: Any, conversation_id: str, top_k: int = 50) -> list[SearchResult]:
+def thread_results(
+    collection: Any, conversation_id: str, top_k: int = 50, *, visible: _VisibleResults = list
+) -> list[SearchResult]:
     """Retrieve one conversation's messages in date order, validating the requested limit."""
     if not conversation_id or not conversation_id.strip():
         return []
     if top_k <= 0:
         raise ValueError("top_k must be a positive integer.")
 
-    conv_filter: dict[str, Any] = {"conversation_id": {"$eq": conversation_id.strip()}}
-    return _ordered_thread_results(*_thread_rows(collection, conv_filter, top_k), top_k=top_k)
+    # A plain value is matched in SQL; an operator condition would load every row of the collection.
+    conv_filter: dict[str, Any] = {"conversation_id": conversation_id.strip()}
+    return _ordered_thread_results(*_thread_rows(collection, conv_filter, top_k), top_k=top_k, visible=visible)
 
 
-def thread_results_for_uids(collection: Any, uids: list[str], top_k: int = 50) -> list[SearchResult]:
+def thread_results_for_uids(
+    collection: Any, uids: list[str], top_k: int = 50, *, visible: _VisibleResults = list
+) -> list[SearchResult]:
     """Retrieve the given emails' messages in thread date order, validating the requested limit."""
     if not uids:
         return []
     if top_k <= 0:
         raise ValueError("top_k must be a positive integer.")
     uid_filter: dict[str, Any] = {"uid": {"$in": list(uids)}}
-    return _ordered_thread_results(*_thread_rows(collection, uid_filter, top_k), top_k=top_k)
+    return _ordered_thread_results(*_thread_rows(collection, uid_filter, top_k), top_k=top_k, visible=visible)
 
 
 def _ordered_thread_results(
-    all_ids: list[str], all_docs: list[str | None], all_metas: list[dict[str, Any]], *, top_k: int
+    all_ids: list[str],
+    all_docs: list[str | None],
+    all_metas: list[dict[str, Any]],
+    *,
+    top_k: int,
+    visible: _VisibleResults,
 ) -> list[SearchResult]:
-    """Deduplicate collection rows per email and order them by thread date."""
+    """Drop hidden rows, deduplicate the rest per email, and order them by thread date."""
     results = [
         SearchResult(chunk_id=doc_id, text=all_docs[index] or "", metadata=all_metas[index] or {}, distance=0.0)
         for index, doc_id in enumerate(all_ids)
     ]
 
-    deduped = _deduplicate_thread_emails(results)
+    deduped = _deduplicate_thread_emails(visible(results))
     deduped.sort(
         key=lambda result: (
             _parsed_thread_date(result.metadata.get("date")) is None,

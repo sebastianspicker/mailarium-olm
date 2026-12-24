@@ -10,6 +10,7 @@ from .body_boundaries import strip_signature as _strip_signature
 from .html_text import clean_text as _clean_text
 from .html_text import html_to_text as _html_to_text
 from .html_text import looks_like_html as _looks_like_html
+from .html_text import quotes_forwarded_message as _quotes_forwarded_message
 from .html_text import strip_legal_disclaimer_tail as _strip_legal_disclaimer_tail
 
 _RE_NORMALIZED_WROTE = re.compile(
@@ -56,6 +57,32 @@ _REPLY_HEADER_LABELS = frozenset(
         "do",
         "wysłano",
         "wyslano",
+        "temat",
+    }
+)
+_REPLY_SENDER_LABELS = frozenset({"from", "von", "de", "van", "da", "från", "fra", "od"})
+_REPLY_DATE_OR_SUBJECT_LABELS = frozenset(
+    {
+        "sent",
+        "date",
+        "gesendet",
+        "envoyé",
+        "envoyée",
+        "enviado",
+        "verzonden",
+        "inviato",
+        "skickat",
+        "sendt",
+        "wysłano",
+        "wyslano",
+        "subject",
+        "betreff",
+        "objet",
+        "asunto",
+        "assunto",
+        "onderwerp",
+        "oggetto",
+        "emne",
         "temat",
     }
 )
@@ -113,7 +140,7 @@ def _has_newsletter_hint(text: str) -> bool:
     return any(phrase in lowered for phrase in ("unsubscribe", "view in browser", "manage preferences"))
 
 
-BODY_NORMALIZATION_VERSION = 12
+BODY_NORMALIZATION_VERSION = 13
 
 
 @dataclass(frozen=True)
@@ -125,14 +152,20 @@ class NormalizedBody:
     version: int = BODY_NORMALIZATION_VERSION
 
 
-def _normalize_body_candidate(raw: str, source: str) -> NormalizedBody:
+def _html_body_text(raw: str, email_type: str) -> str:
+    """Render an HTML body, keeping quoted blocks when they carry a forwarded message."""
+    keep_quoted = email_type == "forward" or _quotes_forwarded_message(raw)
+    return _html_to_text(raw, strip_quoted=not keep_quoted)
+
+
+def _normalize_body_candidate(raw: str, source: str, email_type: str) -> NormalizedBody:
     """Normalize one candidate body representation."""
     if not raw or not raw.strip():
         return NormalizedBody("", source)
     if source == "body_html":
-        return NormalizedBody(_normalize_candidate_text(_html_to_text(raw)), "body_html")
+        return NormalizedBody(_normalize_candidate_text(_html_body_text(raw, email_type)), "body_html")
     if _looks_like_html(raw):
-        return NormalizedBody(_normalize_candidate_text(_html_to_text(raw)), "body_text_html")
+        return NormalizedBody(_normalize_candidate_text(_html_body_text(raw, email_type)), "body_text_html")
     return NormalizedBody(_normalize_candidate_text(_clean_text(raw)), "body_text")
 
 
@@ -147,7 +180,7 @@ def _normalize_candidate_text(text: str) -> str:
 
 
 def _strip_normalized_quoted_content(text: str, email_type: str) -> str:
-    """Strip conservative quoted tails before persistence for replies/forwards."""
+    """Strip conservative quoted tails before persistence for replies."""
     if not text:
         return ""
     stripped, quoted_lines = _strip_quoted_content(text, email_type)
@@ -157,8 +190,8 @@ def _strip_normalized_quoted_content(text: str, email_type: str) -> str:
 
 
 def _strip_normalized_reply_header_tail(text: str, email_type: str) -> str:
-    """Strip tail-only reply header blocks for replies/forwards."""
-    if not text or email_type == "original":
+    """Strip tail-only reply header blocks for replies."""
+    if not text or email_type in ("original", "forward"):
         return text
 
     lines = text.splitlines()
@@ -173,6 +206,12 @@ def _strip_normalized_reply_header_tail(text: str, email_type: str) -> str:
             return head
 
     return text
+
+
+def split_reply_header_tail(text: str) -> tuple[str, str]:
+    """Split a reply before the mail header under which Outlook quotes the earlier message without any marks."""
+    head = _strip_normalized_reply_header_tail(text, "reply")
+    return (head, text[len(head) :].strip()) if head != text else (text, "")
 
 
 def _separator_header_head(lines: list[str], start: int) -> str:
@@ -203,10 +242,21 @@ def _reply_header_head(lines: list[str], start: int) -> str:
         return ""
     first_header_idx = header_indices[0]
     ordinal = header_candidates.index(first_header_idx)
-    if ordinal > 8 or _leading_header_count(lines, header_candidates[ordinal:]) < 3:
+    count = _leading_header_count(lines, header_candidates[ordinal:])
+    if ordinal > 8 or count < 3 or not _is_mail_header_block([lines[pos] for pos in header_candidates[ordinal:][:count]]):
         return ""
     # Cut at the header itself: lines before it are the reply (often a short greeting, text and sign-off).
     return "\n".join(lines[:first_header_idx]).rstrip()
+
+
+def _is_mail_header_block(header_lines: list[str]) -> bool:
+    """Require a sender that reads as a person or address, plus a date or subject line."""
+    fields = [(label.strip().casefold(), value.strip()) for label, _, value in (line.partition(":") for line in header_lines)]
+    has_sender = any(
+        label in _REPLY_SENDER_LABELS and ("@" in value or "<" in value or (value[:1].isalpha() or value[:1] in "\"'"))
+        for label, value in fields
+    )
+    return has_sender and any(label in _REPLY_DATE_OR_SUBJECT_LABELS for label, _ in fields)
 
 
 def _bounded_non_empty_positions(lines: list[str], start: int, limit: int) -> list[int]:
@@ -310,9 +360,9 @@ def _text_noise_score(text: str) -> int:
     return sum(scores)
 
 
-def _select_normalized_body(body_text: str, body_html: str) -> NormalizedBody:
-    text_candidate = _normalize_body_candidate(body_text, "body_text")
-    html_candidate = _normalize_body_candidate(body_html, "body_html")
+def _select_normalized_body(body_text: str, body_html: str, email_type: str = "original") -> NormalizedBody:
+    text_candidate = _normalize_body_candidate(body_text, "body_text", email_type)
+    html_candidate = _normalize_body_candidate(body_html, "body_html", email_type)
 
     if resolved := _obvious_normalized_candidate(text_candidate, html_candidate):
         return resolved

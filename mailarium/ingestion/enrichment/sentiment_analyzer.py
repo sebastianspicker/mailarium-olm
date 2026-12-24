@@ -85,6 +85,16 @@ _NEGATION_WORDS = {
     "won't",
     "can't",
     "cannot",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "haven't",
+    "hasn't",
+    "hadn't",
+    "couldn't",
+    "wouldn't",
+    "shouldn't",
     "nicht",
     "kein",
     "keine",
@@ -105,7 +115,7 @@ class SentimentResult:
 
 def _tokenize(text: str) -> list[str]:
     """Simple lowercase word tokenizer."""
-    return re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", text.lower(), flags=re.UNICODE)
+    return re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", text.lower().replace("’", "'"), flags=re.UNICODE)
 
 
 def analyze(text: str) -> SentimentResult:

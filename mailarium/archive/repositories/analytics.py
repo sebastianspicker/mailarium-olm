@@ -34,6 +34,14 @@ _LANGUAGE_METADATA_QUERY = """SELECT
         AND detected_language_confidence = 'low' THEN 1 ELSE 0 END) AS low_confidence_labeled_rows,
     SUM(CASE WHEN COALESCE(detected_language_reason, '') LIKE 'short_text_%' THEN 1 ELSE 0 END) AS short_text_rows
     FROM emails"""
+# A word of a single message ranks by one score alone; two is the smallest number that drops such one-offs
+# and still leaves keywords for a sender or folder with few messages.
+_MIN_KEYWORD_MESSAGES = 2
+
+
+def _fold_address(value: object) -> str:
+    """Return an address as it is compared: without surrounding space, in lower case."""
+    return str(value or "").strip().lower()
 
 
 @archive_repository
@@ -44,7 +52,12 @@ class AnalyticsRepository(ArchiveRepository):
     # Cluster operations
     # ------------------------------------------------------------------
 
-    def insert_clusters_batch(self, assignments: list[tuple[str, int, float]]) -> None:
+    def clear_clusters(self) -> None:
+        """Delete all clusters and assignments; the caller's next commit makes it atomic with the new rows."""
+        self.conn.execute("DELETE FROM email_clusters")
+        self.conn.execute("DELETE FROM cluster_info")
+
+    def insert_clusters_batch(self, assignments: list[tuple[str, int, float]], *, commit: bool = True) -> None:
         """Insert cluster assignments.
 
         Each tuple: (email_uid, cluster_id, distance_to_centroid).
@@ -53,9 +66,10 @@ class AnalyticsRepository(ArchiveRepository):
             "INSERT OR REPLACE INTO email_clusters(email_uid, cluster_id, distance) VALUES(?, ?, ?)",
             assignments,
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
-    def insert_cluster_info(self, clusters: list[dict]) -> None:
+    def insert_cluster_info(self, clusters: list[dict], *, commit: bool = True) -> None:
         """Insert cluster metadata.
 
         Each dict: {cluster_id, size, representative_uid, label}.
@@ -64,7 +78,8 @@ class AnalyticsRepository(ArchiveRepository):
             "INSERT OR REPLACE INTO cluster_info(cluster_id, size, representative_uid, label) VALUES(?, ?, ?, ?)",
             [(c["cluster_id"], c["size"], c.get("representative_uid"), c.get("label")) for c in clusters],
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def emails_in_cluster(self, cluster_id: int, limit: int = 50) -> list[dict]:
         """Get emails in a specific cluster."""
@@ -99,7 +114,7 @@ class AnalyticsRepository(ArchiveRepository):
         self.conn.execute("DELETE FROM email_topics")
         self.conn.execute("DELETE FROM topics")
 
-    def insert_topics(self, topics: list[dict]) -> None:
+    def insert_topics(self, topics: list[dict], *, commit: bool = True) -> None:
         """Insert topic definitions.
 
         Each dict: {id: int, label: str, top_words: list[str]}.
@@ -108,15 +123,17 @@ class AnalyticsRepository(ArchiveRepository):
             "INSERT OR REPLACE INTO topics(id, label, top_words) VALUES(?, ?, ?)",
             [(t["id"], t["label"], json.dumps(t["top_words"])) for t in topics],
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
-    def insert_email_topics_batch(self, email_uid: str, topic_weights: list[tuple[int, float]]) -> None:
+    def insert_email_topics_batch(self, email_uid: str, topic_weights: list[tuple[int, float]], *, commit: bool = True) -> None:
         """Insert topic assignments for an email."""
         self.conn.executemany(
             "INSERT OR REPLACE INTO email_topics(email_uid, topic_id, weight) VALUES(?, ?, ?)",
             [(email_uid, topic_id, weight) for topic_id, weight in topic_weights],
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def top_keywords(
         self,
@@ -134,7 +151,7 @@ class AnalyticsRepository(ArchiveRepository):
         if sender or folder:
             query += " JOIN emails e ON ek.email_uid = e.uid"
             if sender:
-                conditions.append("e.sender_email = ?")
+                conditions.append("LOWER(e.sender_email) = LOWER(?)")
                 params.append(sender)
             if folder:
                 conditions.append(
@@ -152,8 +169,8 @@ class AnalyticsRepository(ArchiveRepository):
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
 
-        query += " GROUP BY ek.keyword ORDER BY avg_score DESC LIMIT ?"
-        params.append(limit)
+        query += " GROUP BY ek.keyword HAVING COUNT(DISTINCT ek.email_uid) >= ? ORDER BY avg_score DESC LIMIT ?"
+        params.extend((_MIN_KEYWORD_MESSAGES, limit))
 
         rows = self.conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
@@ -201,6 +218,12 @@ class AnalyticsRepository(ArchiveRepository):
     # Contact / Communication queries
     # ------------------------------------------------------------------
 
+    def _folding_conn(self) -> sqlite3.Connection:
+        """Return the connection with ``fold_address`` defined; SQLite's ``LOWER`` changes ASCII only."""
+        conn = self.conn
+        conn.create_function("fold_address", 1, _fold_address, deterministic=True)
+        return conn
+
     @staticmethod
     def _canonical_contact_identity(email_address: str) -> str:
         """Return a conservative canonical identity for contact aggregation.
@@ -221,18 +244,23 @@ class AnalyticsRepository(ArchiveRepository):
 
     def top_contacts(self, email_address: str, limit: int = 20) -> list[dict]:
         """Top communication partners (bidirectional frequency)."""
-        rows = self.conn.execute(
-            """SELECT partner, SUM(cnt) AS total
+        email_address = _fold_address(email_address)
+        rows = (
+            self._folding_conn()
+            .execute(
+                """SELECT partner, SUM(cnt) AS total
                FROM (
-                 SELECT recipient_email AS partner, email_count AS cnt
-                 FROM communication_edges WHERE sender_email = ?
+                 SELECT fold_address(recipient_email) AS partner, email_count AS cnt
+                 FROM communication_edges WHERE fold_address(sender_email) = ?
                  UNION ALL
-                 SELECT sender_email AS partner, email_count AS cnt
-                 FROM communication_edges WHERE recipient_email = ?
+                 SELECT fold_address(sender_email) AS partner, email_count AS cnt
+                 FROM communication_edges WHERE fold_address(recipient_email) = ?
                )
-               GROUP BY partner ORDER BY total DESC LIMIT ?""",
-            (email_address, email_address, max(limit * 4, limit)),
-        ).fetchall()
+               GROUP BY partner ORDER BY total DESC, partner LIMIT ?""",
+                (email_address, email_address, max(limit * 4, limit)),
+            )
+            .fetchall()
+        )
         focal_identity = self._canonical_contact_identity(email_address)
         totals_by_identity: dict[str, int] = defaultdict(int)
         display_by_identity: dict[str, str] = {}
@@ -244,29 +272,35 @@ class AnalyticsRepository(ArchiveRepository):
             if not canonical_partner or canonical_partner == focal_identity:
                 continue
             totals_by_identity[canonical_partner] += int(row["total"] or 0)
-            display_by_identity.setdefault(canonical_partner, canonical_partner)
+            # Rows come most frequent first, so this is the spelling stored most often.
+            display_by_identity.setdefault(canonical_partner, partner)
         ranked = sorted(totals_by_identity.items(), key=lambda item: (-item[1], item[0]))
         return [{"partner": display_by_identity[identity], "total": total} for identity, total in ranked[:limit]]
 
     def communication_between(self, email_a: str, email_b: str) -> dict:
         """Bidirectional stats between two addresses."""
-        rows = self.conn.execute(
-            """SELECT sender_email, email_count, first_date, last_date
+        email_a, email_b = _fold_address(email_a), _fold_address(email_b)
+        rows = (
+            self._folding_conn()
+            .execute(
+                """SELECT fold_address(sender_email) AS sender, email_count, first_date, last_date
                FROM communication_edges
-               WHERE (sender_email=? AND recipient_email=?)
-                  OR (sender_email=? AND recipient_email=?)""",
-            (email_a, email_b, email_b, email_a),
-        ).fetchall()
+               WHERE (fold_address(sender_email)=? AND fold_address(recipient_email)=?)
+                  OR (fold_address(sender_email)=? AND fold_address(recipient_email)=?)""",
+                (email_a, email_b, email_b, email_a),
+            )
+            .fetchall()
+        )
 
         a_to_b_count = 0
         b_to_a_count = 0
         dates: list[str] = []
         last_dates: list[str] = []
         for r in rows:
-            if r["sender_email"] == email_a:
-                a_to_b_count = r["email_count"]
+            if r["sender"] == email_a:
+                a_to_b_count += r["email_count"]
             else:
-                b_to_a_count = r["email_count"]
+                b_to_a_count += r["email_count"]
             if r["first_date"]:
                 dates.append(r["first_date"])
             if r["last_date"]:
@@ -281,9 +315,11 @@ class AnalyticsRepository(ArchiveRepository):
         }
 
     def all_edges(self) -> list[tuple[str, str, int]]:
-        """All communication edges for graph building."""
-        rows = self.conn.execute("SELECT sender_email, recipient_email, email_count FROM communication_edges").fetchall()
-        return [(r["sender_email"], r["recipient_email"], r["email_count"]) for r in rows]
+        """All communication edges for graph building, one per pair of folded addresses."""
+        totals: dict[tuple[str, str], int] = defaultdict(int)
+        for r in self.conn.execute("SELECT sender_email, recipient_email, email_count FROM communication_edges"):
+            totals[_fold_address(r["sender_email"]), _fold_address(r["recipient_email"])] += r["email_count"]
+        return [(sender, recipient, count) for (sender, recipient), count in totals.items()]
 
     # ------------------------------------------------------------------
     # Relationship queries
@@ -300,20 +336,21 @@ class AnalyticsRepository(ArchiveRepository):
 
         min_shared = max(min_shared, 1)
 
+        sender_emails = [_fold_address(address) for address in sender_emails]
         placeholders = _sql_in_placeholders(sender_emails)
         query = (
             f"SELECT r.address AS recipient,"  # nosec B608
-            f" GROUP_CONCAT(DISTINCT e.sender_email) AS senders,"  # nosec B608
-            f" COUNT(*) AS total_emails"  # nosec B608
+            f" GROUP_CONCAT(DISTINCT fold_address(e.sender_email)) AS senders,"  # nosec B608
+            f" COUNT(DISTINCT e.uid) AS total_emails"  # nosec B608
             f" FROM recipients r"  # nosec B608
             f" JOIN emails e ON r.email_uid = e.uid"  # nosec B608
-            f" WHERE e.sender_email IN ({placeholders})"  # nosec B608
+            f" WHERE fold_address(e.sender_email) IN ({placeholders})"  # nosec B608
             f" AND r.type IN ('to', 'cc')"  # nosec B608
             f" GROUP BY r.address"  # nosec B608
-            f" HAVING COUNT(DISTINCT e.sender_email) >= ?"  # nosec B608
+            f" HAVING COUNT(DISTINCT fold_address(e.sender_email)) >= ?"  # nosec B608
             f" ORDER BY total_emails DESC"  # nosec B608
         )
-        rows = self.conn.execute(query, [*sender_emails, min_shared]).fetchall()
+        rows = self._folding_conn().execute(query, [*sender_emails, min_shared]).fetchall()
 
         return [
             {
@@ -333,15 +370,16 @@ class AnalyticsRepository(ArchiveRepository):
         if not sender_emails:
             return []
 
+        sender_emails = [_fold_address(address) for address in sender_emails]
         placeholders = _sql_in_placeholders(sender_emails)
         query = (
-            f"SELECT sender_email, date, uid, subject"  # nosec B608
+            f"SELECT fold_address(sender_email) AS sender_email, date, uid, subject"  # nosec B608
             f" FROM emails"  # nosec B608
-            f" WHERE sender_email IN ({placeholders})"  # nosec B608
+            f" WHERE fold_address(sender_email) IN ({placeholders})"  # nosec B608
             f" AND date IS NOT NULL"  # nosec B608
             f" ORDER BY date ASC"  # nosec B608
         )
-        rows = self.conn.execute(query, sender_emails).fetchall()
+        rows = self._folding_conn().execute(query, sender_emails).fetchall()
 
         return [dict(r) for r in rows]
 
@@ -365,7 +403,7 @@ class AnalyticsRepository(ArchiveRepository):
             query += " AND SUBSTR(date, 1, 10) <= ?"
             params.append(date_to[:10])
         if sender:
-            query += " AND sender_email = ?"
+            query += " AND LOWER(sender_email) = LOWER(?)"
             params.append(sender)
         rows = self.conn.execute(query, params).fetchall()
         return [r["date"] for r in rows if r["date"]]
@@ -373,7 +411,7 @@ class AnalyticsRepository(ArchiveRepository):
     def response_pairs(self, sender: str | None = None, limit: int = 100) -> list[dict]:
         """Join reply→original via in_reply_to = message_id."""
         query = """
-            SELECT reply.sender_email AS reply_sender,
+            SELECT LOWER(reply.sender_email) AS reply_sender,
                    reply.date AS reply_date,
                    original.sender_email AS original_sender,
                    original.date AS original_date
@@ -383,7 +421,7 @@ class AnalyticsRepository(ArchiveRepository):
         """
         params: list = []
         if sender:
-            query += " AND reply.sender_email = ?"
+            query += " AND LOWER(reply.sender_email) = LOWER(?)"
             params.append(sender)
         query += " ORDER BY reply.date DESC LIMIT ?"
         params.append(limit)

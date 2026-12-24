@@ -13,6 +13,10 @@ from mailarium.platform.repo_paths import normalize_local_path, validate_runtime
 from mailarium.platform.settings import get_settings
 
 
+class ArchiveUnavailableError(RuntimeError):
+    """The configured SQLite archive does not exist, and reading must not create it."""
+
+
 class McpRuntimeState:
     """Own one registered MCP server's runtime generation and path overrides.
 
@@ -37,6 +41,8 @@ class McpRuntimeState:
         self._lease_local = threading.local()
         self._reset_pending = False
         self._closed = False
+        # Held for the whole run of an ingest or maintenance job, so a retried call cannot start a second one.
+        self.job_lock = threading.Lock()
 
     @staticmethod
     def _validated_override(path: str | None, *, field_name: str) -> str | None:
@@ -63,8 +69,11 @@ class McpRuntimeState:
             return self._runtime
 
     def get_retriever(self) -> Any:
-        """Return the active generation's shared search engine."""
-        return self.get_application_runtime().search_engine
+        """Return the active generation's shared search engine over an existing archive."""
+        runtime = self.get_application_runtime()
+        if runtime.archive_database is None:
+            raise ArchiveUnavailableError(f"SQLite database not available: {runtime.sqlite_path}")
+        return runtime.search_engine
 
     def get_archive_database(self) -> Any:
         """Return the active generation's archive database when it exists."""

@@ -15,8 +15,6 @@ from .sync import MailboxSynchronizer
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase, MailboxRepository
 
-PersistRecord = Callable[..., Any]
-
 
 class MailboxService:
     """Compose accounts, synchronization, proposal policy, and proposal execution at the UI boundary."""
@@ -29,14 +27,11 @@ class MailboxService:
         policy: MailboxRuntimePolicy | None = None,
         gateway_factory: GatewayFactory | None = None,
         embedder_factory: Callable[[], Any] | None = None,
-        persist_record: PersistRecord | None = None,
     ) -> None:
         self.store = store
         self.db = db
         self.policy = policy or MailboxRuntimePolicy.from_env()
         self.embedder_factory = embedder_factory
-        self._owns_store = db is None
-        self._persist_record = persist_record
         self._accounts = MailboxAccounts(store, self.policy, gateway_factory)
         self._synchronizer = MailboxSynchronizer(
             self._accounts,
@@ -44,20 +39,10 @@ class MailboxService:
             db=db,
             policy=self.policy,
             embedder_factory=embedder_factory,
-            persist_records=_persist_records_default if persist_record is None else self._persist_records_individually,
+            persist_records=_persist_records,
         )
         self._proposal_policy = ProposalPolicy(self._accounts, store)
         self._executor = ProposalExecutor(self._accounts, store)
-
-    def close(self) -> None:
-        """Close a standalone store without closing an injected archive database."""
-        if self._owns_store:
-            self.store.close()
-
-    def _persist_records_individually(self, records: Any, **kwargs: Any) -> list[Any]:
-        """Retain the per-record contract for explicitly injected persistence adapters."""
-        persist = self._persist_record or _persist_record_default
-        return [persist(record, **kwargs) for record in records]
 
     def configure_account(
         self,
@@ -153,6 +138,14 @@ class MailboxService:
         """Return one proposal with decoded immutable target and parameter payloads."""
         return self._proposal_policy.proposal(proposal_id)
 
+    def expire_stale_claim(self, proposal_id: str) -> dict[str, Any]:
+        """Return one proposal, uncertain if its execution was abandoned; no remote call is made."""
+        return self._proposal_policy.expire_stale_claim(proposal_id)
+
+    def describe_proposal(self, proposal_id: str) -> dict[str, Any]:
+        """Return the affected message as the approving person knows it; no remote call is made."""
+        return self._proposal_policy.describe(proposal_id)
+
     def approve(self, proposal_id: str) -> dict[str, Any]:
         """Approve as the trusted local human surface; no actor input is accepted."""
         return self._proposal_policy.approve(proposal_id)
@@ -174,13 +167,7 @@ class MailboxService:
         return self._executor.reconcile(proposal_id)
 
 
-def _persist_record_default(record: Any, **kwargs: Any) -> Any:
-    from mailarium.ingestion.mailbox_ingest import persist_mailbox_record
-
-    return persist_mailbox_record(record, **kwargs)
-
-
-def _persist_records_default(records: Any, **kwargs: Any) -> Any:
+def _persist_records(records: Any, **kwargs: Any) -> Any:
     from mailarium.ingestion.mailbox_ingest import persist_mailbox_records
 
     return persist_mailbox_records(records, **kwargs)

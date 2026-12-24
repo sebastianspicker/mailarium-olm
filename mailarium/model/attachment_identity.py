@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,6 +29,11 @@ _UMLAUT_ASCII_MAP = str.maketrans(
 def _normalized_filename(filename: str) -> str:
     """Normalize filenames for case-insensitive attachment identity matching."""
     return compact(filename).casefold()
+
+
+def folded_file_name(name: object) -> str:
+    """Return a file name as it is compared between two sources, which may compose umlauts differently."""
+    return unicodedata.normalize("NFC", str(name or "")).casefold()
 
 
 def compute_attachment_content_sha256(content: bytes | bytearray | memoryview | None) -> str:

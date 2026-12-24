@@ -9,12 +9,13 @@ from typing import NoReturn
 
 from dotenv import load_dotenv
 
+from mailarium.archive import ArchiveVersionError
 from mailarium.interfaces.cli.commands import admin, analytics, browse, evidence, export, mailbox, search, topics, training
 from mailarium.interfaces.cli.dependencies import CliDependencies
 from mailarium.interfaces.cli.parser import build_parser
 from mailarium.interfaces.runtime import ApplicationRuntime
 from mailarium.platform.repo_paths import PathPolicyError
-from mailarium.platform.settings import configure_logging
+from mailarium.platform.settings import SettingsError, configure_logging
 from mailarium.platform.validation import validate_date_window
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, CliDependencies], None]] = {
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> None:
     """
     try:
         _main(argv)
-    except PathPolicyError as exc:
+    except (PathPolicyError, SettingsError, ArchiveVersionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
 
@@ -77,12 +78,17 @@ def _main(argv: list[str] | None) -> None:
     args = parse_args(argv)
     configure_logging(getattr(args, "log_level", None))
     try:
+        if args.subcommand == "training" and args.training_action == "fine-tune":
+            training.run_fine_tune_command(args)
+            sys.exit(0)
         with ApplicationRuntime(
             vector_index_path=getattr(args, "vector_index_path", None),
             sqlite_path=getattr(args, "sqlite_path", None),
             sparse_enabled=True if getattr(args, "learned_sparse", False) else None,
             image_search_enabled=True if getattr(args, "image_search", False) else None,
         ) as runtime:
+            if _configures_account(args) and not args.sqlite_path:
+                runtime.open_archive_database()  # First-run setup; a --sqlite-path must already exist.
             archive_database = runtime.archive_database
             if archive_database is None:
                 _missing_archive_error()
@@ -104,6 +110,11 @@ def _main(argv: list[str] | None) -> None:
         print("  uv sync --all-extras")
         print(f"Details: {exc}")
         sys.exit(2)
+
+
+def _configures_account(args: argparse.Namespace) -> bool:
+    """Return whether the command only stores mailbox settings and reads no mail."""
+    return args.subcommand == "mailbox" and args.mailbox_action == "accounts" and args.mailbox_accounts_action == "configure"
 
 
 def _missing_archive_error() -> NoReturn:

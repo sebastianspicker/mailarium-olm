@@ -26,11 +26,13 @@ import json
 import logging
 import os
 import sys
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from dotenv import load_dotenv
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from mailarium import __version__
 
@@ -39,32 +41,11 @@ if TYPE_CHECKING:
     from mailarium.mailbox.service import MailboxService
     from mailarium.retrieval.retriever import SearchEngine
 
-try:
-    from mcp.server.fastmcp import FastMCP as _FastMCP
-    from mcp.types import ToolAnnotations as _MCPToolAnnotations
-
-    _MCP_IMPORT_ERROR: ModuleNotFoundError | None = None
-    FastMCP = cast(Any, _FastMCP)  # re-export of external class
-    ToolAnnotations = cast(Any, _MCPToolAnnotations)
-except ModuleNotFoundError as exc:  # pragma: no cover - exercised in interpreter-specific entrypoint tests
-    _MCP_IMPORT_ERROR = exc
-    FastMCP = cast(Any, None)  # fallback when MCP is unavailable
-
-    @dataclass
-    class _FallbackToolAnnotations:
-        # camelCase attributes are MCP protocol spec contract names.
-        title: str
-        readOnlyHint: bool
-        destructiveHint: bool
-        idempotentHint: bool
-        openWorldHint: bool
-
-    ToolAnnotations = cast(Any, _FallbackToolAnnotations)
-
 from mailarium.interfaces.mcp.instance_lock import acquire_instance_lock, release_instance_lock
-from mailarium.interfaces.mcp.runtime_state import McpRuntimeState
+from mailarium.interfaces.mcp.runtime_state import ArchiveUnavailableError, McpRuntimeState
+from mailarium.platform.repo_paths import PathPolicyError
 from mailarium.platform.sanitization import sanitize_untrusted_text
-from mailarium.platform.settings import clear_settings_cache, get_settings
+from mailarium.platform.settings import SettingsError, clear_settings_cache, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -93,33 +74,6 @@ def _log_startup_info(state: McpRuntimeState) -> None:
         logger.info(line)
 
 
-def _missing_mcp_runtime_message() -> str:
-    """Explain how to start the server with an interpreter that provides FastMCP."""
-    return (
-        "The active Python interpreter does not have the 'mcp' package installed. "
-        "Use '.venv/bin/python -m mailarium.mcp_server' or install this project's dependencies in the current interpreter."
-    )
-
-
-class _MissingFastMCP:
-    """Fallback MCP runtime placeholder when the active interpreter lacks the mcp package."""
-
-    def __init__(self, _name: str):
-        self._name = _name
-
-    def tool(self, *args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Preserve import-time tool decoration until the missing runtime fails at startup."""
-
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
-            return fn
-
-        return _decorator
-
-    def run(self) -> None:
-        """Fail explicitly when the optional MCP runtime is unavailable."""
-        raise SystemExit(_missing_mcp_runtime_message())
-
-
 def _tool_annotations(title: str) -> Any:
     """Standardized non-destructive MCP tool annotations."""
     return ToolAnnotations(
@@ -127,6 +81,17 @@ def _tool_annotations(title: str) -> Any:
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
+        openWorldHint=False,
+    )
+
+
+def _scan_annotations(title: str) -> Any:
+    """Read-only tool annotations where a scan_id makes a repeated call return something else."""
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=False,
         openWorldHint=False,
     )
 
@@ -146,7 +111,7 @@ def _write_tool_annotations(title: str) -> Any:
 
 
 def _destructive_write_annotations(title: str) -> Any:
-    """Tool annotations for local writes that delete data."""
+    """Tool annotations for local writes that delete or replace data."""
     return ToolAnnotations(
         title=title,
         readOnlyHint=False,
@@ -157,7 +122,7 @@ def _destructive_write_annotations(title: str) -> Any:
 
 
 def _idempotent_write_annotations(title: str) -> Any:
-    """Tool annotations for idempotent write operations (report/export/ingest)."""
+    """Tool annotations for writes that change nothing when repeated, such as an ingest or a proposal."""
     return ToolAnnotations(
         title=title,
         readOnlyHint=False,
@@ -210,6 +175,11 @@ class ToolDeps:
         """Expose the shared proposal-gated mailbox service."""
         return cast("MailboxService | None", self._state.get_mailbox_service())
 
+    @property
+    def job_lock(self) -> threading.Lock:
+        """Expose the lock that admits one ingest or maintenance job at a time."""
+        return self._state.job_lock
+
     def resolved_runtime_paths(self) -> tuple[str, str]:
         """Expose the active archive paths without coupling tools to this module."""
         return self._state.resolved_runtime_paths()
@@ -220,9 +190,13 @@ class ToolDeps:
 
     async def offload(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run blocking tool work through this registration's leased state."""
-        return await self._state.offload(fn, *args, **kwargs)
+        try:
+            return await self._state.offload(fn, *args, **kwargs)
+        except ArchiveUnavailableError:
+            return self.DB_UNAVAILABLE
 
     tool_annotations = staticmethod(_tool_annotations)
+    scan_annotations = staticmethod(_scan_annotations)
     write_tool_annotations = staticmethod(_write_tool_annotations)
     destructive_write_annotations = staticmethod(_destructive_write_annotations)
     idempotent_write_annotations = staticmethod(_idempotent_write_annotations)
@@ -234,11 +208,10 @@ class ToolDeps:
 
 def create_mcp_server(state: McpRuntimeState) -> Any:
     """Register one MCP server whose tools resolve through ``state``."""
-    server = FastMCP("mailarium") if FastMCP is not None else _MissingFastMCP("mailarium")
-    if FastMCP is not None:
-        from mailarium.interfaces.mcp.tools import register_all
+    from mailarium.interfaces.mcp.tools import register_all
 
-        register_all(cast(Any, server), ToolDeps(state))
+    server = FastMCP("mailarium")
+    register_all(server, ToolDeps(state))
     return server
 
 
@@ -263,13 +236,17 @@ def main(argv: list[str] | None = None) -> None:
     # Clear any previously cached settings so they reflect the .env values
     # loaded above instead of a stale Settings instance built before load_dotenv ran.
     clear_settings_cache()
-    args = _build_arg_parser().parse_args(argv)
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
     state = McpRuntimeState(
         vector_index_path=getattr(args, "vector_index_path", None),
         sqlite_path=getattr(args, "sqlite_path", None),
     )
-    if _MCP_IMPORT_ERROR is not None:
-        raise SystemExit(_missing_mcp_runtime_message()) from _MCP_IMPORT_ERROR
+    try:
+        state.resolved_runtime_paths()
+        get_settings()
+    except (PathPolicyError, SettingsError) as exc:
+        parser.error(str(exc))
     try:
         acquire_instance_lock(state)
         _log_startup_info(state)

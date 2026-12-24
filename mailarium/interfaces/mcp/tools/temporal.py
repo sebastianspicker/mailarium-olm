@@ -21,6 +21,7 @@ def register(mcp: Any, deps: ToolDepsProto) -> None:
         analysis='volume': email volume grouped by day/week/month.
         analysis='activity': hour-of-day x day-of-week heatmap.
         analysis='response_times': recent-sample response times per sender, based on up to 500 canonical reply pairs.
+        Date filters apply to volume only; activity takes no filters.
         """
 
         def _work(db: ArchiveDatabase) -> str:

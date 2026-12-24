@@ -112,14 +112,11 @@ class ApplicationRuntime:
             if self._closed:
                 return
             self._closed = True
-            mailbox_service = self._mailbox_service
             search_engine = self._search_engine
             archive_database = self._archive_database
             self._mailbox_service = None
             self._search_engine = None
             self._archive_database = None
-        if mailbox_service is not None:
-            mailbox_service.close()
         if search_engine is not None:
             search_engine.close()
         if archive_database is not None:

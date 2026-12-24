@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from ...locking import archive_repository
 from .rows import _stamp
 from .session import MailboxSessionRepository
 
 
+@archive_repository
 class MailboxAccountRepository(MailboxSessionRepository):
     """Mailbox account configuration and the selected-folder allowlist."""
 

@@ -57,7 +57,8 @@ class LocalLateInteractionBackend:
         """Rerank a bounded candidate set through the verified local protocol.
 
         The request is capped at 100 candidates and two million serialized
-        characters. Stable input order breaks equal-score ties.
+        characters; further candidates follow the scored ones in their input
+        order. Stable input order breaks equal-score ties.
 
         Raises:
             LateInteractionError: If local artifacts, payloads, runner output,
@@ -99,7 +100,7 @@ class LocalLateInteractionBackend:
         )
         from .models import SearchResult as SearchResultModel
 
-        return [
+        reranked = [
             SearchResultModel(
                 chunk_id=result.chunk_id,
                 text=result.text,
@@ -110,8 +111,9 @@ class LocalLateInteractionBackend:
                 },
                 distance=max(0.0, min(2.0, 1.0 - scores[result.chunk_id])),
             )
-            for _position, result in ranked[:top_k]
+            for _position, result in ranked
         ]
+        return [*reranked, *results[_MAX_CANDIDATES:]][:top_k]
 
 
 def _run_bounded_runner(

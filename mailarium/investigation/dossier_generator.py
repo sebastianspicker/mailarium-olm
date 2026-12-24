@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from jinja2 import Environment, FileSystemLoader
 
-from .formatting import format_date, format_file_size, strip_html_tags, write_html_or_pdf
+from .evidence_exporter import quote_match, source_texts, write_logged_file
+from .formatting import format_date, format_file_size, render_html_or_pdf, visible_controls
 
 if TYPE_CHECKING:
     from mailarium.archive import ArchiveDatabase
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
+_MAX_RELATIONSHIPS = 10
 
 GENERAL_CATEGORY_GLOSSARY: dict[str, str] = {
     "fact": "Source-grounded information that can be checked against the underlying record",
@@ -51,6 +53,7 @@ class DossierGenerator:
             loader=FileSystemLoader(str(_TEMPLATE_DIR)),
             autoescape=True,
         )
+        self._env.filters["visible"] = visible_controls
 
     def preview(
         self,
@@ -107,12 +110,12 @@ class DossierGenerator:
         for item in enriched_items:
             item["appendix_ref"] = uid_to_appendix.get(item.get("email_uid", ""), "")
 
-        relationship_data = self._gather_relationships(
+        relationship_data, relationships_left_out = self._gather_relationships(
             enriched_items,
             include_relationships,
             persons_of_interest,
         )
-        custody_events = self._db.custody.get_custody_chain(limit=500) if include_custody else []
+        custody = self._custody_data(enriched_items) if include_custody else {}
         glossary = GENERAL_CATEGORY_GLOSSARY
         stats = self._compute_summary_stats(enriched_items, glossary)
         scope = self._build_scope_data(category, min_relevance)
@@ -120,6 +123,7 @@ class DossierGenerator:
         template_vars = {
             **stats,
             **scope,
+            **custody,
             "title": title,
             "collection_reference": collection_reference,
             "custodian": custodian,
@@ -128,11 +132,12 @@ class DossierGenerator:
             "evidence_count": len(enriched_items),
             "email_count": len(source_emails),
             "evidence_items": enriched_items,
+            "outdated_count": sum(item["quote_match"]["outdated"] for item in enriched_items),
             "source_emails": source_emails,
             "include_relationships": include_relationships and bool(relationship_data),
             "relationship_data": relationship_data,
+            "relationships_left_out": relationships_left_out,
             "include_custody": include_custody,
-            "custody_events": custody_events,
         }
 
         # The hash is returned in the API response only - embedding a document's
@@ -165,6 +170,7 @@ class DossierGenerator:
         thread_topics = self._thread_topics(enriched_items)
         for idx, item in enumerate(enriched_items, 1):
             self._enrich_evidence_item(item, idx, thread_topics)
+            item["quote_match"] = quote_match(self._db, item)
 
         return enriched_items
 
@@ -212,6 +218,11 @@ class DossierGenerator:
         source_emails = [self._source_email(full) for uid in sorted(email_uids) if (full := uid_to_full.get(uid))]
         uid_to_appendix = self._number_appendices(source_emails, enriched_items)
         self._enrich_source_emails(source_emails, uid_to_full, self._email_quotes(enriched_items))
+        matches: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in enriched_items:
+            matches[str(item.get("email_uid") or "")].append(item["quote_match"])
+        for email in source_emails:
+            email["source_texts"] = source_texts(uid_to_full[email["uid"]], matches[email["uid"]])
         return source_emails, uid_to_appendix
 
     @staticmethod
@@ -225,7 +236,6 @@ class DossierGenerator:
             "date": raw_date,
             "date_formatted": format_date(raw_date),
             "subject": full.get("subject", ""),
-            "body_text": strip_html_tags(full.get("body_text")),
             "content_sha256": raw_sha,
             "content_sha256_display": raw_sha or "(not available)",
             "to": ", ".join(full.get("to", [])),
@@ -284,23 +294,38 @@ class DossierGenerator:
                 }
             )
 
+    def _custody_data(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Load the whole custody record of the included evidence and name the items whose collection was not logged."""
+        numbers = {str(item["id"]): item["evidence_number"] for item in items}
+        events = self._db.custody.evidence_custody_events(
+            [item["id"] for item in items], sorted({item["email_uid"] for item in items if item.get("email_uid")})
+        )
+        added = set()
+        for event in events:
+            target_id = str(event["target_id"] or "")
+            event["evidence_number"] = numbers.get(target_id, "") if event["target_type"] == "evidence" else ""
+            if event["action"] == "evidence_add":
+                added.add(event["evidence_number"])
+        return {
+            "custody_events": events,
+            "custody_missing": ", ".join(number for number in numbers.values() if number not in added),
+        }
+
     def _gather_relationships(
         self,
         enriched_items: list[dict[str, Any]],
         include: bool,
         persons_of_interest: list[str] | None,
-    ) -> list[dict[str, Any]]:
-        """Build relationship profiles for persons of interest (max 10)."""
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Build profiles for the first persons of interest and return the addresses beyond the limit."""
         if not include or not self._network:
-            return []
-        targets = [p for p in (persons_of_interest or []) if p]
-        if not targets:
-            targets = list(
-                {address for item in enriched_items if isinstance((address := item.get("sender_email")), str) and address}
-            )
-        if not targets:
-            return []
-        return [self._network.relationship_summary(addr) for addr in sorted(targets)[:10]]
+            return [], []
+        addresses = [p for p in (persons_of_interest or []) if p] or [
+            str(item.get("sender_email") or "") for item in enriched_items
+        ]
+        targets = sorted({address.strip().lower() for address in addresses} - {""})
+        shown, left_out = targets[:_MAX_RELATIONSHIPS], targets[_MAX_RELATIONSHIPS:]
+        return [self._network.relationship_summary(address) for address in shown], left_out
 
     @staticmethod
     def _compute_summary_stats(
@@ -440,22 +465,16 @@ class DossierGenerator:
             {"output_path": str, "format": str, "evidence_count": int, "dossier_hash": str}
         """
         result = self.generate(**kwargs)
-        result_meta = write_html_or_pdf(result["html"], output_path, fmt)
-        # The HTML hash does not describe a rendered PDF; hash the written bytes instead.
-        dossier_hash = result["dossier_hash"]
-        if result_meta["format"] == "pdf":
-            dossier_hash = hashlib.sha256(Path(result_meta["output_path"]).read_bytes()).hexdigest()
+        output, data, result_meta = render_html_or_pdf(result["html"], output_path, fmt)
+        details = {"format": result_meta["format"], "evidence_count": result["evidence_count"]}
+        # The HTML hash does not describe a rendered PDF; report the hash of the written bytes.
+        dossier_hash = write_logged_file(
+            self._db, "dossier_generate", output, data, target=result_meta["output_path"], details=details
+        )
         result_meta.update(
             evidence_count=result["evidence_count"],
             email_count=result["email_count"],
             dossier_hash=dossier_hash,
-        )
-        self._db.custody.log_custody_event(
-            "dossier_generate",
-            target_type="export",
-            target_id=result_meta["output_path"],
-            details={"format": result_meta["format"], "evidence_count": result["evidence_count"]},
-            content_hash=dossier_hash,
         )
         return result_meta
 

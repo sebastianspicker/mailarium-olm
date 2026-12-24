@@ -111,14 +111,21 @@ def _attachment_evidence_profile(
     }
 
 
-def _attachment_record_for_candidate(data: _CandidateData, uid: str, filename: str) -> dict[str, Any] | None:
-    """Return the matching attachment record for one candidate, if the DB exposes it."""
-    if not uid or not filename:
+def _attachment_record_for_candidate(
+    data: _CandidateData, uid: str, filename: str, metadata: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Match by content hash, then attachment id, then a filename that only one attachment carries."""
+    if not uid:
         return None
-    for attachment in data.attachments_by_uid.get(uid, []):
-        if str(attachment.get("name") or "") == filename:
-            return attachment
-    return None
+    records = data.attachments_by_uid.get(uid, [])
+    for key in ("content_sha256", "attachment_id"):
+        wanted = str(metadata.get(key) or "")
+        if wanted:
+            for attachment in records:
+                if str(attachment.get(key) or "") == wanted:
+                    return attachment
+    named = [attachment for attachment in records if filename and str(attachment.get("name") or "") == filename]
+    return named[0] if len(named) == 1 else None
 
 
 def _attachment_filename(metadata: dict[str, Any], text: str) -> str:
@@ -159,19 +166,27 @@ def _attachment_info(
 
 
 def _attachment_provenance(
-    metadata: dict[str, Any], record: dict[str, Any] | None, result: Any, uid: str, filename: str, start: int, end: int
+    metadata: dict[str, Any],
+    record: dict[str, Any] | None,
+    result: Any,
+    uid: str,
+    filename: str,
+    start: int | None,
+    end: int | None,
 ) -> dict[str, Any]:
     """Construct a stable attachment evidence handle with byte-range, hash, and locator provenance."""
     rec = record or {}
+    char_start, char_end = int(metadata.get("char_start") or 0), int(metadata.get("char_end") or 0)
+    location = f"{char_start}:{char_end}" if start is None else f"{start}:{end}"
     return {
-        "evidence_handle": f"attachment:{uid}:{filename}:{result.chunk_id}:{start}:{end}",
+        "evidence_handle": f"attachment:{uid}:{filename}:{result.chunk_id}:{location}",
         "uid": uid,
         "chunk_id": result.chunk_id,
         "snippet_start": start,
         "snippet_end": end,
         "source_scope": str(metadata.get("source_scope") or "attachment_text"),
-        "char_start": start,
-        "char_end": end,
+        "char_start": char_start,
+        "char_end": char_end,
         "surface_hash": str(metadata.get("surface_hash") or ""),
         "attachment_id": str(metadata.get("attachment_id") or rec.get("attachment_id") or ""),
         "content_sha256": str(metadata.get("content_sha256") or rec.get("content_sha256") or ""),

@@ -25,30 +25,37 @@ class QueryEncoder:
         self._query_cache: collections.OrderedDict[str, list[list[float]]] = collections.OrderedDict()
         # Concurrent MCP searches share this cache; check-then-move/evict must not interleave.
         self._cache_lock = threading.Lock()
+        # Parallel first searches must not each construct, and so load, their own model.
+        self._load_lock = threading.Lock()
 
     @property
     def embedder(self) -> MultiVectorEmbedder:
         """Return the multi-vector embedder, constructing it on first use."""
         if self._embedder is None:
-            from .multi_vector_embedder import MultiVectorEmbedder
-
-            settings = self._settings
-            self._embedder = MultiVectorEmbedder(
-                model_name=settings.embedding_model,
-                device=settings.device,
-                sparse_enabled=settings.sparse_enabled,
-                sparse_model=settings.sparse_model,
-                sparse_model_revision=settings.sparse_model_revision,
-                batch_size=settings.embedding_batch_size,
-                load_mode=settings.embedding_load_mode,
-                model_revision=settings.embedding_model_revision,
-            )
+            with self._load_lock:
+                if self._embedder is None:
+                    self._embedder = self._build_embedder()
         return self._embedder
 
     @embedder.setter
     def embedder(self, embedder: MultiVectorEmbedder) -> None:
         """Use a caller-supplied encoder, such as a local deterministic test encoder."""
         self._embedder = embedder
+
+    def _build_embedder(self) -> MultiVectorEmbedder:
+        from .multi_vector_embedder import MultiVectorEmbedder
+
+        settings = self._settings
+        return MultiVectorEmbedder(
+            model_name=settings.embedding_model,
+            device=settings.device,
+            sparse_enabled=settings.sparse_enabled,
+            sparse_model=settings.sparse_model,
+            sparse_model_revision=settings.sparse_model_revision,
+            batch_size=settings.embedding_batch_size,
+            load_mode=settings.embedding_load_mode,
+            model_revision=settings.embedding_model_revision,
+        )
 
     def encode(self, query: str) -> list[list[float]]:
         """Encode a query string, using a bounded cache to avoid re-encoding."""

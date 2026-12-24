@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
+from .presentation import single_line_markup
 from .workspace import _document_markup
 
 if TYPE_CHECKING:
@@ -29,9 +30,12 @@ def render_evidence_capture(*, database: ArchiveDatabase, uid: str) -> None:
         if filters.get(key):
             context.append(f"{label}: {filters[key]}")
     if context:
+        chips = "".join(f"<span>{escape(value)}</span>" for value in context)
         st.markdown(
-            "<div class='capture-context'><span class='register'>Found while asking</span>"
-            "<div class='search-control-chips'>" + "".join(f"<span>{escape(value)}</span>" for value in context) + "</div></div>",
+            single_line_markup(
+                "<div class='capture-context'><span class='register'>Found while asking</span>"
+                f"<div class='search-control-chips'>{chips}</div></div>"
+            ),
             unsafe_allow_html=True,
         )
     try:
@@ -152,7 +156,10 @@ def _render_quote_status(db: ArchiveDatabase, uid: str, quote: str) -> None:
         label = "No text match in the stored message. You can still save it as unverified."
         status_class = "quote-status is-unmatched"
     st.markdown(f"<div class='{status_class}'>{escape(label)}</div>", unsafe_allow_html=True)
-    st.caption("Matching ignores case, spacing, Unicode form and punctuation. A match confirms the words, not the conclusion.")
+    st.caption(
+        "Case, punctuation and numbers have to match; line breaks and the style of quotation marks do not. "
+        "A match confirms the words, not the conclusion."
+    )
 
 
 def _render_saved_finding(item: dict[str, Any]) -> None:

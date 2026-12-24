@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
-from contextlib import contextmanager
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,16 +13,17 @@ import numpy as np
 from mailarium.platform.settings import (
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_EMBEDDING_MODEL_REVISION,
+    env_bool,
+    env_int,
     resolve_device,
     resolve_embedding_batch_size,
     resolve_embedding_load_mode,
 )
 
-from .sparse_encoder import SparseTextEncoder, hub_offline_flag
+from .offline_loading import offline_model_load
+from .sparse_encoder import SparseTextEncoder
 
 _URL_CREDENTIALS = re.compile(r"(://)[^/@\s]+@")
-_MPS_CLEAR_INTERVAL = int(os.environ.get("MPS_CACHE_CLEAR_INTERVAL", "1"))
-_MPS_CACHE_CLEAR_ENABLED = os.environ.get("MPS_CACHE_CLEAR_ENABLED", "0") == "1"
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,7 @@ class MultiVectorEmbedder:
         self.load_mode = resolve_embedding_load_mode(load_mode)
         self.batch_size = batch_size or resolve_embedding_batch_size(self.device)
         self._model: Any | None = None
+        self._load_lock = threading.Lock()
         self._encode_count = 0
         self._sparse_encoder = (
             SparseTextEncoder(
@@ -166,6 +167,12 @@ class MultiVectorEmbedder:
         """Load the dense encoder once, honoring local-only model availability."""
         if self._model is not None:
             return
+        with self._load_lock:
+            if self._model is None:
+                self._load_model()
+
+    def _load_model(self) -> None:
+        """Construct the SentenceTransformer while the caller holds the load lock."""
         try:
             from sentence_transformers import SentenceTransformer
 
@@ -176,7 +183,7 @@ class MultiVectorEmbedder:
             }
             if self.load_mode == "local_only":
                 kwargs["local_files_only"] = True
-            with _offline_model_load(self.load_mode == "local_only"):
+            with offline_model_load(self.load_mode == "local_only"):
                 self._model = SentenceTransformer(self.model_name, **kwargs)
         except Exception as exc:
             if self.load_mode == "local_only":
@@ -203,10 +210,10 @@ class MultiVectorEmbedder:
 
     def _mps_cache_clear(self) -> None:
         """Periodically free MPS allocator cache when the configured interval is reached."""
-        if self.device != "mps" or not _MPS_CACHE_CLEAR_ENABLED:
+        if self.device != "mps" or not env_bool("MPS_CACHE_CLEAR_ENABLED", False):
             return
         self._encode_count += 1
-        if self._encode_count % _MPS_CLEAR_INTERVAL:
+        if self._encode_count % env_int("MPS_CACHE_CLEAR_INTERVAL", 1):
             return
         try:
             import torch
@@ -219,7 +226,7 @@ class MultiVectorEmbedder:
 
 def _is_model_fetch_error(exc: Exception) -> bool:
     """Return whether a load failure comes from reading or downloading model files (OS or HTTP transport)."""
-    return isinstance(exc, OSError) or type(exc).__module__.split(".", 1)[0] in {"httpx", "httpcore"}
+    return isinstance(exc, OSError) or type(exc).__module__.split(".", 1)[0] in {"httpx2", "httpcore2"}
 
 
 def _to_list_of_lists(vectors: Any) -> list[list[float]]:
@@ -229,31 +236,3 @@ def _to_list_of_lists(vectors: Any) -> list[list[float]]:
     if isinstance(vectors, list) and vectors and hasattr(vectors[0], "tolist"):
         return [vector.tolist() for vector in vectors]
     return vectors
-
-
-@contextmanager
-def _offline_model_load(enabled: bool):
-    """Temporarily force Hugging Face libraries into offline mode."""
-    if not enabled:
-        yield
-        return
-    old_hf = os.environ.get("HF_HUB_OFFLINE")
-    old_tx = os.environ.get("TRANSFORMERS_OFFLINE")
-    old_st = os.environ.get("DISABLE_SAFETENSORS_CONVERSION")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "1"
-    try:
-        with hub_offline_flag():
-            yield
-    finally:
-        _restore_environment("HF_HUB_OFFLINE", old_hf)
-        _restore_environment("TRANSFORMERS_OFFLINE", old_tx)
-        _restore_environment("DISABLE_SAFETENSORS_CONVERSION", old_st)
-
-
-def _restore_environment(name: str, value: str | None) -> None:
-    if value is None:
-        os.environ.pop(name, None)
-    else:
-        os.environ[name] = value

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from mailarium.model.attachment_identity import attachment_chunk_token
-from mailarium.model.body_boundaries import strip_quoted_content, strip_signature
+from mailarium.model.body_boundaries import strip_quoted_content
 from mailarium.model.chunks import EmailChunk
 from mailarium.model.message_formatting import build_email_header
 
@@ -70,6 +70,8 @@ def _attachment_options(att_index: int, values: dict[str, object]) -> Attachment
 # For CJK-heavy corpora, consider lowering MAX_CHUNK_CHARS to ~600-800.
 MAX_CHUNK_CHARS = 1500
 OVERLAP_CHARS = 200
+_MAX_LABEL_CHARS = 300
+_REPEATED_LABELS = ("subject", "base_subject", "thread_topic", "sender_name", "sender_email")
 
 
 def chunk_email(email_dict: dict) -> list[EmailChunk]:
@@ -127,15 +129,22 @@ class _EmailChunkContext:
     metadata: dict[str, object]
 
 
+def _label(value: object) -> str:
+    """Bound a header value that is repeated in every chunk; SQLite keeps the full value."""
+    text = str(value or "")
+    return text if len(text) <= _MAX_LABEL_CHARS else f"{text[: _MAX_LABEL_CHARS - 1]}…"
+
+
 def _email_chunk_context(email_dict: dict, *, preserve_full_body: bool = False) -> _EmailChunkContext:
     """Collect stable email and thread metadata shared by every body chunk."""
+    labels = {key: _label(email_dict[key]) for key in _REPEATED_LABELS if email_dict.get(key)}
+    email_dict = {**email_dict, **labels}
     body = str(email_dict.get("body") or "")
     if preserve_full_body:
         quoted_lines = 0
-        had_signature = False
     else:
+        # The body is already signature-stripped by normalization; a second pass would cut content.
         body, quoted_lines = strip_quoted_content(body, email_dict.get("email_type", "original"))
-        body, had_signature = strip_signature(body)
     att_names = email_dict.get("attachment_names", [])
     metadata = {
         "uid": email_dict["uid"],
@@ -157,7 +166,6 @@ def _email_chunk_context(email_dict: dict, *, preserve_full_body: bool = False) 
         "bcc": ", ".join(email_dict.get("bcc", [])),
         "attachment_names": ", ".join(att_names),
         "attachment_count": str(len(att_names)),
-        "has_signature": str(had_signature),
         "categories": ", ".join(email_dict.get("categories", []) or []),
         "is_calendar_message": str(email_dict.get("is_calendar_message", False)),
         "thread_topic": email_dict.get("thread_topic", "") or "",
@@ -166,7 +174,6 @@ def _email_chunk_context(email_dict: dict, *, preserve_full_body: bool = False) 
         "surface_hash": hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest(),
     }
     quoted_note = f"\n[Quoted: ~{quoted_lines} lines omitted]" if quoted_lines else ""
-    signature_note = "\n[Signature stripped]" if had_signature else ""
     return _EmailChunkContext(
         uid=email_dict["uid"],
         body=body,
@@ -175,7 +182,7 @@ def _email_chunk_context(email_dict: dict, *, preserve_full_body: bool = False) 
         sender_name=email_dict.get("sender_name", ""),
         sender_email=email_dict.get("sender_email", ""),
         date=email_dict.get("date", ""),
-        notes=quoted_note + signature_note,
+        notes=quoted_note,
         metadata=metadata,
     )
 
@@ -322,10 +329,11 @@ def _chunk_attachment(
     if not text or not text.strip():
         return []
 
-    subject = parent_metadata.get("subject", "")
+    parent_metadata = {**parent_metadata, "subject": _label(parent_metadata.get("subject"))}
+    subject = parent_metadata["subject"]
     date = parent_metadata.get("date", "")
     filename_hash = attachment_chunk_token(attachment_id=options.attachment_id, filename=filename, att_index=options.att_index)
-    header = f'[Attachment: {filename} from email "{subject}" ({date})]'
+    header = f'[Attachment: {_label(filename)} from email "{subject}" ({date})]'
     normalized_parent_metadata = {str(key): _normalize_metadata_value(value) for key, value in parent_metadata.items()}
     source_text = str(text)
     index_text = _attachment_index_text(source_text, options.normalized_text)
@@ -358,7 +366,7 @@ def _chunk_attachment(
         if i == 0:
             chunk_text = f"{header}\n\n[Part 1/{len(segments_with_offsets)}]\n{segment}"
         else:
-            chunk_text = f"[{filename} - Part {i + 1}/{len(segments_with_offsets)}]\n{segment}"
+            chunk_text = f"[{_label(filename)} - Part {i + 1}/{len(segments_with_offsets)}]\n{segment}"
 
         verbatim_start = min(start_offset, len(source_text))
         verbatim_end = min(end_offset, len(source_text))

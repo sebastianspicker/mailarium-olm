@@ -9,6 +9,37 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Changed
 
+- Unknown values of `RUNTIME_PROFILE`, `EMBEDDING_LOAD_MODE` and
+  `MCP_MODEL_PROFILE` are now an error instead of silently becoming the
+  default. Unreadable numbers and booleans are logged. `OLM_MAX_*` and
+  `MPS_CACHE_CLEAR_*` are now also read from `.env`.
+- An evidence quote counts as verified only when the message contains it
+  literally, as whole words with the same case, punctuation and numbers. Run
+  `mailarium evidence verify` once: some quotes may lose their mark. The check
+  names every item whose mark changed and compares the stored content hashes.
+- MCP tools refuse filters that the selected mode would ignore, page thread
+  lookups, proposals and categories, and name everything a shortened answer
+  leaves out. Only one ingest, maintenance or mailbox sync job runs at a time.
+- An archive written by a newer release is refused and not changed. Schema
+  upgrades run in one transaction.
+- Archive schema 37: an index for the check of the embedding model, and a mark
+  for messages without entities, so that `--incremental --extract-entities`
+  does not analyse them again. An archive is upgraded when it is first opened;
+  earlier releases then refuse it, so make a backup before.
+- Attachment text is stored once. The table `attachment_surfaces` is no longer
+  written or read.
+- `transformers` 5.25.1 (closes CVE-2026-145808), `sentence-transformers` 6.2.0
+  and `huggingface-hub` 2.8.0. `rank_bm25` is only a development dependency.
+- The spreadsheet record type `time system_export` is now `time_system_export`.
+- `--resume` continues only the newest unfinished run of a file of the same
+  size. It starts over after a failure recorded by an earlier release and after
+  `reset-index`.
+- Reranked scores now use the range from 0 to 1 instead of 0.50 to 0.73, so a
+  saved `min_score` for reranked searches selects differently.
+- Dates in quoted mail headers without a time zone stay local times instead of
+  being stored as UTC.
+- The network view counts sent and received messages, not one per recipient.
+
 - General CI runs automatically for Dependabot-authored pull requests and
   remains manually dispatchable. Read-only security checks run independently
   on pushes, pull requests and a weekly schedule; Pages deployment is manual.
@@ -51,6 +82,59 @@ and this project follows semantic versioning principles for public interfaces.
 
 ### Fixed
 
+- Data that could be lost or changed: `--resume` skipped messages that were
+  parsed but not stored; `--reingest-bodies --force`, `--reingest-metadata`,
+  `--reprocess-degraded-attachments` and a mailbox sync could replace full
+  bodies, attachment text and identities by a preview or nothing. Existing
+  content now stays unless the new source is more complete.
+- Mailbox writes: an action whose outcome is unknown is never repeated by
+  itself and never reported as failed. The approval screen shows the message
+  or draft as it is now, with hidden characters made visible, and outdated
+  targets are refused. Marking mail as read or deleting it no longer triggers a
+  read receipt.
+- Mailbox sync: an unreadable item or folder is reported and the rest is
+  synchronized; server errors never skip mail; attachments over the budget are
+  loaded by later runs; different text under one Message-ID stays separate.
+- Web pages show text from messages as text. Names, subjects and bodies can no
+  longer be read as Markdown or HTML.
+- Ingest: one message with illegal characters, oversized values or a malformed
+  attachment is skipped or marked and no longer stops the run. Vectors missing
+  after `reset-index` are restored by ingesting again. A locked archive is
+  waited for, an interrupted ingest stops after the current batch, and the
+  vector index is published once per job and updated in place.
+- Text: inline answers, lists, postscripts, short replies and forwarded
+  content are no longer cut with quoted history. German dates, footers,
+  headers, encodings and calendar time zones are read correctly. A legal footer
+  no longer takes the text above it along, and text after an attachment inside
+  a message is read. Header, HTML and address parsing takes linear time.
+- Attachments: ODT, RTF, legacy Office, UTF-16 and grouped presentation text
+  is extracted; expansion of Office, PDF and ZIP files is bounded; every cut is
+  marked, including pages and archive members that gave no text; empty table
+  cells keep their place; each chunk names its page, sheet and archive member.
+- Search: filters are resolved before ranking, so rare senders, folders and
+  dates are found in large archives. Repeated terms count in keyword search,
+  keyword indexes need a fraction of the memory, reranked scores use the full
+  range, image search works with Transformers 5, and parallel first searches
+  load each model once. The web search keeps the engine's order. A search that
+  could not check every match says so. Searches go on while another process
+  writes or builds the index.
+- Answer context shows matched passages verbatim with their offsets, marks
+  quoted history as quoted and attributes it only on visible proof. A scan
+  session reaches every match, not only those ranked first.
+- Evidence exports show the stored text unchanged and say where each quote was
+  found. The dossier lists the complete custody log of its items. An export is
+  logged before its file is written, and a failed one leaves no partial file.
+  The CSV makes formulas harmless for every separator.
+- Analytics: addresses that differ only in case are one person, duplicates are
+  searched in every subject group, actions and decisions need whole, unnegated
+  trigger words, and clusters have a representative message.
+- `email_report` with `type="writing"` beside a search could block the MCP
+  server for good. Locks are now taken in one documented order.
+- Strictly redacted reports also hide people in entity lists and response
+  times, and state how much was redacted. Dates and periods stay readable.
+- `scripts/ops/clean_workspace.sh` keeps database copies in `.cache/` and notes
+  in `.agents/`; the reset script recognises archives by content; the release
+  checks also find agent files, ledgers, private tests and mail exports.
 - Word attachments keep their table content on extraction. Forms such as job
   descriptions store their text in tables and previously came out as headings
   only.

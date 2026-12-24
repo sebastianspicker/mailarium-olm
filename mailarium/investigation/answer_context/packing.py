@@ -9,29 +9,40 @@ from mailarium.model.data_shapes import as_dict
 from .budgeting import (
     _compact_snippets_for_budget,
     _compact_timeline_events,
+    _cut_snippet,
     _estimated_json_chars,
     _reindex_evidence,
     _strip_optional_evidence_fields,
     _summarize_conversation_groups_for_budget,
     _summarize_timeline_for_budget,
     _trim_candidate_for_budget,
-    _trim_snippet_for_budget,
     _weakest_evidence_target,
 )
 from .models import AnswerContextPayloadState, AnswerContextRuntime
-from .payload import build_payload, rebuild_runtime_sections
-from .policy import _answer_policy, _final_answer_contract
-from .quality import _answer_quality
-from .threads import _attach_conversation_context, _conversation_group_summaries
+from .payload import build_payload
+
+
+def _public_copy(item: dict[str, Any]) -> dict[str, Any]:
+    """Copy one evidence item so that budgeting leaves the analysed evidence untouched."""
+    copied = dict(item)
+    if isinstance(copied.get("provenance"), dict):
+        copied["provenance"] = dict(copied["provenance"])
+    return copied
 
 
 class AnswerContextPacker:
-    """Apply deterministic compaction phases to one runtime state."""
+    """Shorten the public payload of one runtime state; the analysis of the full evidence stays as computed."""
 
     def __init__(self, runtime: AnswerContextRuntime) -> None:
         """Bind one answer-context runtime and its configured response-size budget."""
         self.runtime = runtime
         self.budget = runtime.settings.mcp_max_json_response_chars
+        self.reductions = 0
+        self.full_groups = len(runtime.conversation_groups)
+        self.full_events = len(runtime.timeline.get("events") or [])
+        runtime.full_candidates, runtime.full_attachment_candidates = runtime.candidates, runtime.attachment_candidates
+        runtime.candidates = [_public_copy(item) for item in runtime.candidates]
+        runtime.attachment_candidates = [_public_copy(item) for item in runtime.attachment_candidates]
 
     @property
     def truncated(self) -> dict[str, int]:
@@ -39,8 +50,11 @@ class AnswerContextPacker:
         return self.runtime.packing["truncated"]
 
     def render(self) -> dict[str, Any]:
-        """Build the current public answer-context payload from runtime state."""
-        return build_payload(AnswerContextPayloadState(self.runtime))
+        """Build the current public answer-context payload with the section reductions applied so far."""
+        payload = build_payload(AnswerContextPayloadState(self.runtime))
+        for reduce_sections, _field_count in _SECTION_REDUCTIONS[: self.reductions]:
+            reduce_sections(payload)
+        return payload
 
     def over_budget(self) -> bool:
         """Determine whether the rendered payload exceeds the configured character budget."""
@@ -50,68 +64,71 @@ class AnswerContextPacker:
         """List candidate identifiers protected from removal because the policy cites them."""
         return [str(uid) for uid in self.runtime.answer_policy.get("cite_candidate_uids", []) if uid]
 
-    def rebuild(self) -> None:
-        """Recompute derived sections after evidence compaction and trim excess timeline events."""
-        runtime = self.runtime
-        rebuild_runtime_sections(
-            runtime,
-            conversation_group_summaries=_conversation_group_summaries,
-            attach_conversation_context=_attach_conversation_context,
-        )
-        compacted, dropped = _compact_timeline_events(runtime.timeline)
-        if dropped > self.truncated["timeline_events"]:
-            self.truncated["timeline_events"] = dropped
-            runtime.timeline = compacted
-
     def compact_groups_and_timeline(self) -> None:
         """Trim conversation groups and timeline events when their rendered payload exceeds budget."""
         runtime = self.runtime
         if len(runtime.conversation_groups) > 3 and self.over_budget():
-            self.truncated["conversation_groups"] = len(runtime.conversation_groups) - 3
             runtime.conversation_groups = runtime.conversation_groups[:3]
-            self._refresh_policy()
             runtime.packing["applied"] = True
         compacted, dropped = _compact_timeline_events(runtime.timeline)
         if dropped > 0 and self.over_budget():
             runtime.timeline = compacted
-            self.truncated["timeline_events"] = dropped
             runtime.packing["applied"] = True
 
-    def _refresh_policy(self) -> None:
-        """Recalculate answer quality, citation policy, and final-answer contract after compaction."""
-        runtime = self.runtime
-        runtime.answer_quality = _answer_quality(
-            candidates=runtime.candidates,
-            attachment_candidates=runtime.attachment_candidates,
-            conversation_groups=runtime.conversation_groups,
-        )
-        runtime.answer_policy = _answer_policy(
-            question=runtime.params.question,
-            evidence_mode=runtime.params.evidence_mode,
-            candidates=runtime.candidates,
-            attachment_candidates=runtime.attachment_candidates,
-            answer_quality=runtime.answer_quality,
-            exact_wording_requested=getattr(runtime.params, "exact_wording_requested", None),
-        )
-        runtime.final_answer_contract = _final_answer_contract(answer_policy=runtime.answer_policy)
-
-    def compact_snippets(self, phase: str) -> None:
-        """Shorten evidence snippets for one phase, then rebuild dependent answer sections."""
+    def summarize_sections(self) -> None:
+        """Condense the thread and timeline sections."""
         if not self.over_budget():
             return
         runtime = self.runtime
+        if runtime.conversation_groups:
+            runtime.conversation_groups, _dropped = _summarize_conversation_groups_for_budget(runtime.conversation_groups)
+        if runtime.timeline.get("events"):
+            runtime.timeline, _dropped = _summarize_timeline_for_budget(runtime.timeline)
+        runtime.packing["applied"] = True
+
+    def strip_optional_fields(self) -> None:
+        """Remove nonessential evidence fields."""
+        if not self.over_budget():
+            return
+        count = _strip_optional_evidence_fields(self.runtime.candidates, self.runtime.attachment_candidates)
+        if count <= 0:
+            return
+        self.truncated["field_compactions"] += count
+        self.runtime.packing["applied"] = True
+
+    def compact_snippets(self, phase: str) -> None:
+        """Shorten evidence snippets for one phase."""
+        if not self.over_budget():
+            return
         count = _compact_snippets_for_budget(
-            runtime.candidates,
-            runtime.attachment_candidates,
+            self.runtime.candidates,
+            self.runtime.attachment_candidates,
             cited_candidate_uids=self.cited_uids(),
             phase=phase,
         )
         if count <= 0:
             return
         self.truncated["snippet_compactions"] += count
-        self.rebuild()
-        self.summarize_sections()
-        runtime.packing["applied"] = True
+        self.runtime.packing["applied"] = True
+
+    def enable_contract_compaction(self) -> None:
+        """Enable compact policy and search representations while the response remains oversized."""
+        runtime = self.runtime
+        if self.over_budget() and not runtime.compact_policy_contract:
+            runtime.compact_policy_contract = True
+            self.truncated["field_compactions"] += 2
+            runtime.packing["applied"] = True
+        if self.over_budget() and not runtime.compact_search:
+            runtime.compact_search = True
+            self.truncated["field_compactions"] += 1
+            runtime.packing["applied"] = True
+
+    def reduce_sections(self) -> None:
+        """Reduce derived payload sections step by step before any evidence is removed."""
+        while self.reductions < len(_SECTION_REDUCTIONS) and self.over_budget():
+            self.truncated["field_compactions"] += _SECTION_REDUCTIONS[self.reductions][1]
+            self.reductions += 1
+            self.runtime.packing["applied"] = True
 
     def drop_weakest_candidates(self) -> None:
         """Remove lowest-priority uncited evidence until the response fits its size budget."""
@@ -133,130 +150,75 @@ class AnswerContextPacker:
                 self.truncated["body_candidates"] += 1
             _reindex_evidence(runtime.candidates)
             _reindex_evidence(runtime.attachment_candidates)
-            self.rebuild()
             runtime.packing["applied"] = True
 
-    def summarize_sections(self) -> None:
-        """Condense thread and timeline sections, then refresh policy derived from retained evidence."""
-        runtime = self.runtime
-        if runtime.conversation_groups:
-            groups, dropped = _summarize_conversation_groups_for_budget(runtime.conversation_groups)
-            self.truncated["conversation_groups"] = max(self.truncated["conversation_groups"], dropped)
-            runtime.conversation_groups = groups
-        if runtime.timeline.get("events"):
-            timeline, dropped = _summarize_timeline_for_budget(runtime.timeline)
-            self.truncated["timeline_events"] = max(self.truncated["timeline_events"], dropped)
-            runtime.timeline = timeline
-        self._refresh_policy()
-
-    def strip_optional_fields(self) -> None:
-        """Remove nonessential evidence fields when snippet compaction cannot meet the budget."""
-        if not self.over_budget():
-            return
-        runtime = self.runtime
-        count = _strip_optional_evidence_fields(
-            runtime.candidates,
-            runtime.attachment_candidates,
-        )
-        if count <= 0:
-            return
-        self.truncated["field_compactions"] += count
-        self.rebuild()
-        self.summarize_sections()
-        runtime.packing["applied"] = True
-
-    def enable_contract_compaction(self) -> None:
-        """Enable compact policy and search representations while the response remains oversized."""
-        runtime = self.runtime
-        if self.over_budget() and not runtime.compact_policy_contract:
-            runtime.compact_policy_contract = True
-            self.truncated["field_compactions"] += 2
-            runtime.packing["applied"] = True
-        if self.over_budget() and not runtime.compact_search:
-            runtime.compact_search = True
-            self.truncated["field_compactions"] += 1
-            runtime.packing["applied"] = True
-
-    def compact_final_sections(self, payload: dict[str, Any]) -> None:
-        """Reduce final payload sections to their essential fields when preliminary packing is insufficient."""
+    def shorten_remaining_evidence(self, payload: dict[str, Any]) -> None:
+        """Reduce the remaining evidence to its essential fields, then to very short snippets."""
+        keys = ("candidates", "attachment_candidates")
         if self.budget <= 0 or _estimated_json_chars(payload) <= self.budget:
             return
-        payload["candidates"] = [_trim_candidate_for_budget(item) for item in list(payload.get("candidates") or [])]
-        payload["attachment_candidates"] = [
-            _trim_candidate_for_budget(item) for item in list(payload.get("attachment_candidates") or [])
+        for key in keys:
+            payload[key] = [_trim_candidate_for_budget(item) for item in list(payload.get(key) or [])]
+        self.truncated["field_compactions"] += 1
+        self.runtime.packing["applied"] = True
+        if _estimated_json_chars(payload) <= self.budget:
+            return
+        for key in keys:
+            for item in payload[key]:
+                self.truncated["snippet_compactions"] += int(_cut_snippet(item, 48))
+
+    def record_removals(self, payload: dict[str, Any]) -> None:
+        """Count removed groups and timeline events from the final section lengths."""
+        self.truncated["conversation_groups"] = self.full_groups - len(payload.get("conversation_groups") or [])
+        self.truncated["timeline_events"] = self.full_events - len((payload.get("timeline") or {}).get("events") or [])
+
+
+def _reduce_to_summaries(payload: dict[str, Any]) -> None:
+    """Keep only the headline fields of answer quality, timeline, and the leading conversation group."""
+    quality = payload.get("answer_quality")
+    if isinstance(quality, dict):
+        payload["answer_quality"] = {
+            "confidence_label": quality.get("confidence_label"),
+            "confidence_score": quality.get("confidence_score"),
+            "top_candidate_uid": quality.get("top_candidate_uid"),
+        }
+    timeline = payload.get("timeline")
+    if isinstance(timeline, dict):
+        payload["timeline"] = _compact_timeline_payload(timeline, include_transition=True)
+    groups = payload.get("conversation_groups")
+    if isinstance(groups, list):
+        payload["conversation_groups"] = [
+            {
+                "thread_group_id": group.get("thread_group_id"),
+                "thread_group_source": group.get("thread_group_source"),
+                "top_uid": group.get("top_uid"),
+                "message_count": group.get("message_count"),
+            }
+            for group in groups[:1]
+            if isinstance(group, dict)
         ]
-        quality = payload.get("answer_quality")
-        if isinstance(quality, dict):
-            payload["answer_quality"] = {
-                "confidence_label": quality.get("confidence_label"),
-                "confidence_score": quality.get("confidence_score"),
-                "top_candidate_uid": quality.get("top_candidate_uid"),
-            }
-        timeline = payload.get("timeline")
-        if isinstance(timeline, dict):
-            payload["timeline"] = _compact_timeline_payload(timeline, include_transition=True)
-        groups = payload.get("conversation_groups")
-        if isinstance(groups, list):
-            payload["conversation_groups"] = [
-                {
-                    "thread_group_id": group.get("thread_group_id"),
-                    "thread_group_source": group.get("thread_group_source"),
-                    "top_uid": group.get("top_uid"),
-                    "message_count": group.get("message_count"),
-                }
-                for group in groups[:1]
-                if isinstance(group, dict)
-            ]
-        self.truncated["field_compactions"] += 4
-        self.runtime.packing["applied"] = True
 
-    def drop_final_sections(self, payload: dict[str, Any]) -> None:
-        """Remove optional final sections and reduce timeline fields to satisfy a strict budget."""
-        if self.budget <= 0 or _estimated_json_chars(payload) <= self.budget:
-            return
-        payload.pop("answer_quality", None)
-        payload.pop("conversation_groups", None)
-        timeline = payload.get("timeline")
-        if isinstance(timeline, dict):
-            payload["timeline"] = _compact_timeline_payload(timeline, include_transition=False)
-        self.truncated["field_compactions"] += 2
-        self.runtime.packing["applied"] = True
 
-    def compact_final_contracts(self, payload: dict[str, Any]) -> None:
-        """Shrink snippets, policy, and search contracts after earlier final-section reductions."""
-        if self.budget <= 0 or _estimated_json_chars(payload) <= self.budget:
-            return
-        for item in list(payload.get("candidates") or []):
-            if isinstance(item, dict):
-                item["snippet"] = _trim_snippet_for_budget(item.get("snippet"), max_chars=48)
-        for item in list(payload.get("attachment_candidates") or []):
-            if isinstance(item, dict):
-                item["snippet"] = _trim_snippet_for_budget(item.get("snippet"), max_chars=48)
-        policy = payload.get("answer_policy")
-        if isinstance(policy, dict):
-            payload["answer_policy"] = {
-                "decision": policy.get("decision"),
-                "verification_mode": policy.get("verification_mode"),
-                "max_citations": policy.get("max_citations"),
-            }
-        self._compact_contract_payload(payload)
-        search = payload.get("search")
-        if isinstance(search, dict):
-            payload["search"] = {
-                "top_k": search.get("top_k"),
-                "hybrid": search.get("hybrid"),
-                "expand_query": search.get("expand_query"),
-                "retrieval_diagnostics": as_dict(search.get("retrieval_diagnostics")),
-            }
-        self.truncated["field_compactions"] += 3
-        self.runtime.packing["applied"] = True
+def _drop_optional_sections(payload: dict[str, Any]) -> None:
+    """Remove answer quality and conversation groups and shorten the timeline further."""
+    payload.pop("answer_quality", None)
+    payload.pop("conversation_groups", None)
+    timeline = payload.get("timeline")
+    if isinstance(timeline, dict):
+        payload["timeline"] = _compact_timeline_payload(timeline, include_transition=False)
 
-    @staticmethod
-    def _compact_contract_payload(payload: dict[str, Any]) -> None:
-        """Compact contract payload to keep bounded tool responses useful."""
-        contract = payload.get("final_answer_contract")
-        if not isinstance(contract, dict):
-            return
+
+def _reduce_contracts(payload: dict[str, Any]) -> None:
+    """Shrink the policy, answer contract, and search sections to their essential fields."""
+    policy = payload.get("answer_policy")
+    if isinstance(policy, dict):
+        payload["answer_policy"] = {
+            "decision": policy.get("decision"),
+            "verification_mode": policy.get("verification_mode"),
+            "max_citations": policy.get("max_citations"),
+        }
+    contract = payload.get("final_answer_contract")
+    if isinstance(contract, dict):
         citation_format = contract.get("citation_format")
         citation_style = str(citation_format.get("style") or "") if isinstance(citation_format, dict) else ""
         payload["final_answer_contract"] = {
@@ -265,15 +227,28 @@ class AnswerContextPacker:
             "required_citation_handles": contract.get("required_citation_handles"),
             "verification_mode": contract.get("verification_mode"),
         }
+    search = payload.get("search")
+    if isinstance(search, dict):
+        payload["search"] = {
+            "top_k": search.get("top_k"),
+            "hybrid": search.get("hybrid"),
+            "expand_query": search.get("expand_query"),
+            "retrieval_diagnostics": as_dict(search.get("retrieval_diagnostics")),
+        }
 
-    def minimal_final_payload(self, payload: dict[str, Any]) -> None:
-        """Apply the final payload fallback by retaining only required search and truncation information."""
-        if self.budget <= 0 or _estimated_json_chars(payload) <= self.budget:
-            return
-        payload.pop("timeline", None)
-        payload["search"] = {"top_k": (payload.get("search") or {}).get("top_k")}
-        self.truncated["field_compactions"] += 2
-        self.runtime.packing["applied"] = True
+
+def _drop_timeline_and_search(payload: dict[str, Any]) -> None:
+    """Keep only the effective result limit of the search section and no timeline."""
+    payload.pop("timeline", None)
+    payload["search"] = {"top_k": (payload.get("search") or {}).get("top_k")}
+
+
+_SECTION_REDUCTIONS = (
+    (_reduce_to_summaries, 4),
+    (_drop_optional_sections, 2),
+    (_reduce_contracts, 3),
+    (_drop_timeline_and_search, 2),
+)
 
 
 def _compact_timeline_payload(timeline: dict[str, Any], *, include_transition: bool) -> dict[str, Any]:
@@ -318,16 +293,16 @@ def pack_answer_context(runtime: AnswerContextRuntime) -> dict[str, Any]:
     )
     if packer.budget > 0:
         packer.compact_groups_and_timeline()
-        packer.compact_snippets("primary")
-        packer.drop_weakest_candidates()
+        packer.summarize_sections()
         packer.strip_optional_fields()
-        packer.compact_snippets("secondary")
+        packer.compact_snippets("primary")
         packer.enable_contract_compaction()
+        packer.compact_snippets("secondary")
+        packer.reduce_sections()
+        packer.drop_weakest_candidates()
     payload = packer.render()
-    packer.compact_final_sections(payload)
-    packer.drop_final_sections(payload)
-    packer.compact_final_contracts(payload)
-    packer.minimal_final_payload(payload)
+    packer.shorten_remaining_evidence(payload)
+    packer.record_removals(payload)
     runtime.packing["estimated_chars_after"] = _estimated_json_chars(payload)
     payload["_packed"] = runtime.packing
     return payload

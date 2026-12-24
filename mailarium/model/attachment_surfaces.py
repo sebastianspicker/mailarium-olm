@@ -386,56 +386,6 @@ def _apply_surface_language(payload: dict[str, Any], surface: dict[str, Any]) ->
     payload["language_confidence"] = _text(surface.get("language_confidence"))
 
 
-def attachment_surface_rows_for_attachment(
-    *,
-    email_uid: str,
-    attachment_name: str,
-    attachment_id: str,
-    extracted_text: str,
-    normalized_text: str,
-    text_locator: dict[str, Any] | None,
-    extraction_state: str,
-    evidence_strength: str,
-    ocr_used: bool,
-    ocr_confidence: float,
-    surfaces: Any = None,
-) -> list[tuple[str, str, str, str, str, str, str, str, str, str, str, float, str, str, str]]:
-    """Build SQL rows for ``attachment_surfaces`` persistence."""
-    payloads = build_attachment_surfaces(
-        attachment_id=attachment_id,
-        extracted_text=extracted_text,
-        normalized_text=normalized_text,
-        text_locator=text_locator,
-        extraction_state=extraction_state,
-        evidence_strength=evidence_strength,
-        ocr_used=ocr_used,
-        ocr_confidence=ocr_confidence,
-        surfaces=surfaces,
-    )
-    rows: list[tuple[str, str, str, str, str, str, str, str, str, str, str, float, str, str, str]] = []
-    for payload in payloads:
-        rows.append(
-            (
-                _text(payload.get("surface_id")),
-                attachment_id,
-                email_uid,
-                attachment_name,
-                _text(payload.get("surface_kind")),
-                _text(payload.get("origin_kind")),
-                _text(payload.get("text")),
-                _text(payload.get("normalized_text")),
-                json.dumps(_dict(payload.get("alignment_map")), ensure_ascii=False),
-                _text(payload.get("language") or "unknown") or "unknown",
-                _text(payload.get("language_confidence")),
-                float(payload.get("ocr_confidence") or 0.0),
-                _text(payload.get("surface_hash")),
-                json.dumps(_dict(payload.get("locator")), ensure_ascii=False),
-                json.dumps(_dict(payload.get("quality")), ensure_ascii=False),
-            )
-        )
-    return rows
-
-
 def primary_surface_payload(surfaces: Any) -> dict[str, Any]:
     """Return the preferred surface payload for chunk metadata propagation."""
     if not isinstance(surfaces, list):
